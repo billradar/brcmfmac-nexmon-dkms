@@ -25,13 +25,13 @@ Status: source audit only; no driver behavior has been changed or claimed to wor
 
 The Nexmon `brcmf_mon_add_vif()` allocates a monitor VIF and waits for `BRCMF_E_IF_ADD`. The event handler sets `ifp->vif`, `vif->ifp`, and the netdev's wireless_dev, but does not set `drvr->mon_if`. Therefore the MSGBUF raw-802.11 receive path cannot resolve the monitor interface as written.
 
-### 2. SDIO RX path has no raw-802.11 delivery path
+### 2. The target's BCDC/SDIO receive path has no raw-802.11 delivery path
 
-The Raspberry Pi target uses SDIO. Its `brcmf_sdio_readframes()` / `brcmf_sdio_rxglom()` paths strip SDPCM framing and dispatch event-channel packets to `brcmf_rx_event()`; other packets go to `brcmf_rx_frame()`. That normal frame path performs protocol header pull and Ethernet protocol classification before `brcmf_netif_rx()`.
+The Raspberry Pi target is a BCM43455 SDIO device. In this source tree, SDIO delivers frames through `brcmf_sdio_readframes()` / `brcmf_sdio_rxglom()`, then the normal path calls `brcmf_rx_frame()`. The protocol layer is selected by `bus_if->proto_type`; the BCDC receive header contains interface index, priority, checksum and data-offset fields, but no MSGBUF-style `FRAME_802_11` packet-type flag. `brcmf_proto_bcdc_hdrpull()` removes the BCDC/FWS headers, and `brcmf_rx_hdrpull()` then applies `eth_type_trans()` before delivery to `brcmf_netif_rx()`.
 
-Unlike the MSGBUF path, the audited SDIO path does not inspect a raw-802.11 frame flag and does not call `brcmf_netif_mon_rx()`. Simply exposing a monitor interface and setting `BRCMF_C_SET_MONITOR` / promiscuous mode is not enough to prove raw frames can reach userspace on this SDIO device.
+The only audited raw-802.11 dispatch is in `brcmf_msgbuf_process_rx_complete()`, which checks `BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11` and calls `brcmf_netif_mon_rx()`. That is a different protocol path from the target's SDIO/BCDC path. Therefore the current Nexmon monitor RX implementation is not wired for BCM43455 SDIO. This is stronger than merely saying the SDIO path lacks an obvious call: its current BCDC framing/parser does not carry the raw-frame discriminator used by the existing monitor RX handler.
 
-Do not add a speculative SDPCM channel or reinterpret ordinary data frames as 802.11. First establish the actual firmware-to-host framing and whether this firmware emits raw monitor frames over SDIO.
+Do not invent a new SDPCM channel or reinterpret ordinary Ethernet data as 802.11. A viable SDIO implementation needs evidence of the firmware's actual raw-monitor transport (or a deliberate firmware-side change) before a host RX decoder can be designed.
 
 ### 3. Monitor feature advertisement is forced in the Nexmon build
 
