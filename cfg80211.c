@@ -656,11 +656,15 @@ static struct wireless_dev *brcmf_mon_add_vif(struct wiphy *wiphy, const char *n
 				      struct vif_params *params)
 {
 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(wiphy);
+	struct brcmf_pub *drvr = cfg->pub;
 	struct brcmf_if *ifp = netdev_priv(cfg_to_ndev(cfg));
 	struct brcmf_cfg80211_vif *vif;
 	int err;
 
-	brcmf_err("brcmf_mon_add_vif called\n");
+	brcmf_dbg(INFO, "Creating monitor interface %s\\n", name);
+
+	if (drvr->mon_if)
+		return ERR_PTR(-EBUSY);
 
 	if (brcmf_cfg80211_vif_event_armed(cfg))
 		return ERR_PTR(-EBUSY);
@@ -708,6 +712,9 @@ static struct wireless_dev *brcmf_mon_add_vif(struct wiphy *wiphy, const char *n
 	//Try to change the ndev to be flagged with "monitor mode"  before going on
 	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
 	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
+
+	/* The MSGBUF RX path uses this pointer for raw 802.11 frames. */
+	drvr->mon_if = ifp;
 
 	return &ifp->vif->wdev;
 
