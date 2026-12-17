@@ -36,6 +36,7 @@ done
 BUILD_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/bcm43455-fw-7.45.265.XXXXXXXX")"
 WORKTREE="$BUILD_ROOT/nexmon"
 cleanup() {
+    cd "$ROOT" || true
     if [ -d "$WORKTREE" ]; then
         git -C "$NEXMON_SOURCE" worktree remove --force "$WORKTREE" >/dev/null 2>&1 ||
             rm -rf "$WORKTREE"
