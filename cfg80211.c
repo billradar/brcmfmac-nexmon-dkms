@@ -661,7 +661,7 @@ static struct wireless_dev *brcmf_mon_add_vif(struct wiphy *wiphy, const char *n
 	struct brcmf_cfg80211_vif *vif;
 	int err;
 
-	brcmf_dbg(INFO, "Creating monitor interface %s\\n", name);
+	brcmf_dbg(INFO, "Creating monitor interface %s\n", name);
 
 	if (drvr->mon_if)
 		return ERR_PTR(-EBUSY);
