@@ -49,7 +49,7 @@ With `NEXMON_MON_IF`, `brcmf_setup_ifmodes()` unconditionally sets `mon_flag = t
 
 1. Preserve `kali/master` as the imported upstream baseline; develop on `development`.
 2. Build the unmodified fork against the exact 6.18.67 Raspberry Pi kernel first. Record module vermagic, dependencies, and load/unload behavior.
-3. The first diagnostic collection is complete. It confirms the stock runtime does not advertise monitor mode, identifies the active firmware FWID, and shows that brcmfmac debugfs data is unavailable. Improve the collector to report symlink targets for firmware files and include `CONFIG_BRCMDBG`/debugfs config.
+3. The first diagnostic collection is complete. It confirms the stock runtime does not advertise monitor mode, identifies the active firmware FWID, and shows that brcmfmac debugfs data is unavailable. The read-only collector now reports firmware symlink targets and resolved paths, hashes the resolved files, and includes `CONFIG_BRCMDBG`, `CONFIG_DEBUG_FS`, and debugfs mount state.
 4. Build the repository's current `development` source against the exact 6.18.67 Raspberry Pi headers in an isolated build directory; do not install or replace the in-tree driver. Record compile output, vermagic, and module dependencies.
 5. Add instrumentation-only diagnostics around IF_ADD/IF_DEL, monitor open/stop, and SDIO RX channel/offset/frame classification. Avoid logging packet payloads or sensitive traffic.
 6. Verify the firmware `cap` iovar and monitor-related iovars/commands on the target. Firmware strings such as `wlc_monitor_attach` are clues, not proof of runtime support.
@@ -65,3 +65,27 @@ With `NEXMON_MON_IF`, `brcmf_setup_ifmodes()` unconditionally sets `mon_flag = t
 - Monitor VIF creation and deletion do not leak interfaces or leave stale pointers.
 - Captured packets are verified as 802.11 frames with valid radiotap metadata, not Ethernet frames relabeled as radiotap.
 - Ordinary managed-mode networking remains functional after monitor mode is stopped.
+
+
+## Follow-up static review — 2026-12-18
+
+### P0/P1-v2 RCU lifetime gate: blocked
+
+The compile-only P0/P1-v2 candidate contains a comment in `brcmf_get_ifp()` claiming that BCDC RX callers hold RCU. A re-review of the pinned Nexmon 6.18 source does not support that claim:
+
+- The SDIO receive path calls `brcmf_rx_frame()` from `brcmf_sdio_readframes()` and `brcmf_sdio_rxglom()`.
+- `brcmf_rx_frame()` calls `brcmf_rx_hdrpull()`, which calls `brcmf_proto_hdrpull()` and then `brcmf_proto_bcdc_hdrpull()`. The BCDC header parser calls `brcmf_get_ifp()`.
+- The inspected `brcmf_rx_frame()` / `brcmf_rx_hdrpull()` and SDIO call path do not establish an `rcu_read_lock()` critical section around that lookup and subsequent use of `ifp`.
+- `brcmf_get_ifp()` is also used by BCDC control-response and TX helpers outside this RX path; those call sites are not made RCU-safe by the P0/P1-v2 patch.
+- `core.h` declares `iflist`, `if2bss`, and `mon_if` as ordinary pointer/index fields, not `__rcu` fields.
+
+Consequently, the P0/P1-v2 use of `READ_ONCE()` / `WRITE_ONCE()` plus `synchronize_rcu()` is not sufficient to protect the observed SDIO/BCDC reader. `synchronize_rcu()` only waits for readers that actually enter the corresponding RCU read-side critical section. The candidate may compile, but this does not establish safe interface lifetime and it must not be installed or loaded.
+
+Before revising this patch, audit the complete lifetime of `ifp` through RX delivery, including reorder handling and any sleepable event path. A valid design must protect the lookup and every later dereference (for example, a properly acquired netdev reference under an appropriate read-side protection, if the complete call chain supports it). Do not simply add an RCU lock around a path that may sleep or retain `ifp` asynchronously. Review the MSGBUF `mon_if` reader separately; the target currently uses SDIO/BCDC with MSGBUF disabled.
+
+### Current safety state
+
+- The P0/P1-v2 module was compile-only; it has not been installed, unloaded, signed, or loaded.
+- The stock in-tree driver and firmware remain untouched.
+- No Monitor Mode runtime behavior is claimed.
+- Firmware identity must still be tied to the exact requested firmware alias and its resolved file, not inferred from a similarly named firmware image.
