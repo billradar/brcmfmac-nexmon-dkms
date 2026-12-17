@@ -67,22 +67,42 @@ run() {
     run modinfo brcmutil
 
     section "FIRMWARE FILES"
-    find /usr/lib/firmware /lib/firmware -type f \
+    for alias in \
+        /lib/firmware/brcm/brcmfmac43455-sdio.bin \
+        /lib/firmware/brcm/brcmfmac43455-sdio.txt \
+        /lib/firmware/cypress/cyfmac43455-sdio-standard.bin \
+        /lib/firmware/cypress/cyfmac43455-sdio-minimal.bin; do
+        if [ -e "$alias" ] || [ -L "$alias" ]; then
+            printf '\\n--- requested firmware alias: %s ---\\n' "$alias"
+            ls -l "$alias"
+            resolved="$(readlink -f "$alias" 2>/dev/null || true)"
+            printf 'resolved=%s\\n' "${resolved:-unresolved}"
+            [ -n "$resolved" ] && [ -f "$resolved" ] && sha256sum "$resolved"
+        fi
+    done
+    find /usr/lib/firmware /lib/firmware \
+        \( -type f -o -type l \) \
         \( -iname '*43455*' -o -iname '*43456*' \) -print 2>/dev/null |
     while IFS= read -r file; do
         ls -l "$file"
-        sha256sum "$file"
+        resolved="$(readlink -f "$file" 2>/dev/null || true)"
+        [ -n "$resolved" ] && [ -f "$resolved" ] && sha256sum "$resolved"
         case "$file" in
             *.bin)
-                if command -v strings >/dev/null 2>&1; then
-                    strings "$file" | grep -iE '(^|[^[:alnum:]_])(monitor|wlc_monitor_attach|radiotap)([^[:alnum:]_]|$)|FWID|Version:' | head -80 || true
+                if command -v strings >/dev/null 2>&1 && [ -n "$resolved" ] && [ -f "$resolved" ]; then
+                    strings "$resolved" | grep -iE '(^|[^[:alnum:]_])(monitor|wlc_monitor_attach|radiotap)([^[:alnum:]_]|$)|FWID|Version:' | head -80 || true
                 fi
                 ;;
         esac
     done
 
     section "DEBUGFS MOUNT AND KERNEL CONFIG"
-    run grep -E '^(CONFIG_DEBUG_FS|CONFIG_BRCMDBG)=' "/boot/config-$(uname -r)"
+    if [ -r "/boot/config-$(uname -r)" ]; then
+        grep -E '^(CONFIG_DEBUG_FS|CONFIG_BRCMDBG)=' "/boot/config-$(uname -r)" || true
+    fi
+    if [ -r /proc/config.gz ]; then
+        zcat /proc/config.gz | grep -E '^(CONFIG_DEBUG_FS|CONFIG_BRCMDBG)=' || true
+    fi
     run mountpoint /sys/kernel/debug
     run ls -ld /sys/kernel/debug
     run modinfo -n brcmfmac
