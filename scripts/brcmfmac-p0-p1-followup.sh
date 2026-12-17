@@ -73,8 +73,8 @@ extract_context() {
     grep -E '^(filename|firmware|parm):' || true
   echo "--- Firmware files and symlinks ---"
   find /lib/firmware /usr/lib/firmware \
-    \\( -iname '*43455*' -o -iname '*cyfmac*' \\) \
-    -exec ls -l {} \\; 2>/dev/null
+    \( -iname '*43455*' -o -iname '*cyfmac*' \) \
+    -exec ls -l {} \; 2>/dev/null
   echo "--- Current Broadcom module metadata ---"
   modinfo brcmfmac_cyw 2>&1 |
     grep -E '^(filename|firmware|parm):' || true
