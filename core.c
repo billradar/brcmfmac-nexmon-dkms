@@ -1030,6 +1030,10 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
 		bphy_err(drvr, "Null interface, bsscfgidx=%d\n", bsscfgidx);
 		return;
 	}
+	/* Clear the monitor RX target before the interface is detached/freed. */
+	if (drvr->mon_if == ifp)
+		drvr->mon_if = NULL;
+
 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx,
 		  ifp->ifidx);
 	ifidx = ifp->ifidx;
