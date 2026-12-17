@@ -93,7 +93,7 @@ PATCHED_SHA256="$(sha256sum "$PATCHED_FW" | awk '{print $1}')"
 [ "$PATCHED_SHA256" != "$BASE_SHA256" ] ||
     die "Patched image is byte-identical to the stock base image"
 
-VERSION_MARKER="$(strings -a "$PATCHED_FW" | grep -m1 -E '7\.45\.265 \\(28bca26 CY nexmon\.org:' || true)"
+VERSION_MARKER="$(strings -a "$PATCHED_FW" | grep -m1 -E '7\.45\.265 \(28bca26 CY nexmon\.org:' || true)"
 [ -n "$VERSION_MARKER" ] || die "Nexmon 7.45.265 version marker not found in output firmware"
 
 mkdir -p "$OUT_DIR"
