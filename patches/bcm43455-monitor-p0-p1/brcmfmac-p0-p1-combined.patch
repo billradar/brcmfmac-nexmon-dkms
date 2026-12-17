@@ -86,11 +86,11 @@ index 6b7ea58..dff31bb 100644
 +		rcu_read_unlock();
  		return;
 +	}
-+
-+	skb->protocol = eth_type_trans(skb, ifp->ndev);
-+	rcu_read_unlock();
  
 -	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
++	rcu_read_unlock();
++
 +	brcmf_fweh_process_skb(drvr, skb, 0, GFP_KERNEL);
  	brcmu_pkt_buf_free_skb(skb);
  }
@@ -178,3 +178,48 @@ index 6b7ea58..dff31bb 100644
  
  	if (drvr->config) {
  		brcmf_p2p_detach(&drvr->config->p2p);
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/core.h b/patches/driver/brcmfmac_6.18.y-nexmon/core.h
+index 5731c9f..2e37af9 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.h
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.h
+@@ -12,6 +12,7 @@
+ 
+ #include <linux/version.h>
+ #include <linux/timer.h>
++#include <linux/rcupdate.h>
+ #include <net/cfg80211.h>
+ #include "fweh.h"
+ 
+@@ -126,7 +127,7 @@ struct brcmf_pub {
+ 
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+-	struct brcmf_if *mon_if;
++	struct brcmf_if __rcu *mon_if;
+ 
+ 	struct mutex proto_block;
+ 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c b/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c
+index c960699..965eb0e 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c
+@@ -1175,15 +1175,18 @@ brcmf_msgbuf_process_rx_complete(struct brcmf_msgbuf *msgbuf, void *buf)
+ 
+ 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
+ 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
+-		ifp = msgbuf->drvr->mon_if;
++		rcu_read_lock();
++		ifp = rcu_dereference(msgbuf->drvr->mon_if);
+ 
+ 		if (!ifp) {
++			rcu_read_unlock();
+ 			bphy_err(drvr, "Received unexpected monitor pkt\n");
+ 			brcmu_pkt_buf_free_skb(skb);
+ 			return;
+ 		}
+ 
+ 		brcmf_netif_mon_rx(ifp, skb);
++		rcu_read_unlock();
+ 		return;
+ 	}
+ 
