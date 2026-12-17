@@ -73,10 +73,10 @@ run() {
         /lib/firmware/cypress/cyfmac43455-sdio-standard.bin \
         /lib/firmware/cypress/cyfmac43455-sdio-minimal.bin; do
         if [ -e "$alias" ] || [ -L "$alias" ]; then
-            printf '\n--- requested firmware alias: %s ---\\n' "$alias"
+            printf '\n--- requested firmware alias: %s ---\n' "$alias"
             ls -l "$alias"
             resolved="$(readlink -f "$alias" 2>/dev/null || true)"
-            printf 'resolved=%s\\n' "${resolved:-unresolved}"
+            printf 'resolved=%s\n' "${resolved:-unresolved}"
             [ -n "$resolved" ] && [ -f "$resolved" ] && sha256sum "$resolved"
         fi
     done
