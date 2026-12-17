@@ -12,12 +12,11 @@ This patchset targets the Raspberry Pi BCM43455 SDIO + BCDC receive path.
 
 - brcmfmac-p0-monitor-lifecycle.patch — P0 monitor interface lifecycle and pointer hardening.
 - brcmfmac-p1-sdio-bcdc-rx.patch — P1 routes SDIO/BCDC monitor RX through the monitor formatter.
-- brcmfmac-p0-p1-combined.patch — both patches in order, for the pristine pinned source.
-- SHA256SUMS — checksums for all patch files in this directory except this manifest.
+- SHA256SUMS — SHA-256 checksums for the two patch files.
 
 ## Apply
 
-Run from the Nexmon submodule root (vendor/nexmon), not the outer DKMS repository root:
+Run from the Nexmon submodule root (vendor/nexmon), not the outer DKMS repository root. Apply P0 first, then P1:
 
     git rev-parse HEAD
     # Must be: 1654e1857766df92086dbfbed5ffd288efc9bd8c
@@ -25,11 +24,14 @@ Run from the Nexmon submodule root (vendor/nexmon), not the outer DKMS repositor
     git status --short -- patches/driver/brcmfmac_6.18.y-nexmon
     # Ensure there are no local modifications to the target source files.
 
-    git apply --check /path/to/brcmfmac-p0-p1-combined.patch
-    git apply /path/to/brcmfmac-p0-p1-combined.patch
+    sha256sum -c /path/to/SHA256SUMS
+    git apply --check /path/to/brcmfmac-p0-monitor-lifecycle.patch
+    git apply /path/to/brcmfmac-p0-monitor-lifecycle.patch
+    git apply --check /path/to/brcmfmac-p1-sdio-bcdc-rx.patch
+    git apply /path/to/brcmfmac-p1-sdio-bcdc-rx.patch
     git diff --check
 
-If P0 is already applied, apply only brcmfmac-p1-sdio-bcdc-rx.patch.
+If P0 is already applied, apply only the P1 patch.
 
 ## Build status and safety
 
