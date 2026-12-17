@@ -53,6 +53,9 @@ grep -Fq 'BRCMF_C_SET_MONITOR rollback failed' "$SRC/core.c" ||
     die "P1 monitor rollback code not found"
 
 note "Compile-only build"
+# Remove only this v2 candidate's previous generated outputs so a failed
+# rebuild cannot be mistaken for a fresh successful module.
+rm -f "$OUT_DIR/brcmfmac.ko" "$OUT_DIR/build-report.txt" "$OUT_DIR/modinfo.txt"
 BUILD_RC=0
 OUT_DIR="$OUT_DIR" JOBS="$JOBS" bash "$ROOT/scripts/build-bcm43455-6.18-candidate.sh" || BUILD_RC=$?
 
@@ -64,6 +67,7 @@ note "Write audit report"
     echo "nexmon_commit=$ACTUAL_COMMIT"
     echo "kernel_release=$KVER"
     echo "jobs=$JOBS"
+    echo "patch_sha256=$(sha256sum "$PATCH" | awk '{print $1}')"
     echo "build_exit_code=$BUILD_RC"
     echo
     echo "===== SOURCE STATUS ====="
