@@ -108,12 +108,3 @@ index dff31bb..8b30161 100644
  		brcmf_net_detach(ifp->ndev, locked);
  	} else {
  		/* Only p2p device interfaces which get dynamically created
- 		 * end up here. In this case the p2p module should be informed
- 		 * about the removal of the interface within the firmware.
- 		 * If not then p2p commands towards the firmware will cause some
- 		 * serious troublesome side effects. The p2p module will clean
- 		 * up the ifp if needed.
- 		 */
- 		brcmf_p2p_ifp_removed(ifp, locked);
- 		kfree(ifp);
- 	}
