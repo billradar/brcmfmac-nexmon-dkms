@@ -33,7 +33,7 @@ run() {
     run test -e "/lib/modules/$(uname -r)/build/Module.symvers"
     if [ -r /proc/config.gz ]; then
         printf '\n--- kernel config (/proc/config.gz) ---\n'
-        zcat /proc/config.gz | grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' || true
+        zcat /proc/config.gz | grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_BRCMDBG|CONFIG_DEBUG_FS|CONFIG_CFG80211)=' || true
     elif [ -r "/boot/config-$(uname -r)" ]; then
         printf '\n--- kernel config (/boot/config-$(uname -r)) ---\n'
         grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' "/boot/config-$(uname -r)" || true
@@ -80,6 +80,13 @@ run() {
                 ;;
         esac
     done
+
+    section "DEBUGFS MOUNT AND KERNEL CONFIG"
+    run grep -E '^(CONFIG_DEBUG_FS|CONFIG_BRCMDBG)=' "/boot/config-$(uname -r)"
+    run mountpoint /sys/kernel/debug
+    run ls -ld /sys/kernel/debug
+    run modinfo -n brcmfmac
+    run modinfo -n brcmfmac_cyw
 
     section "BRCMFMAC DEBUGFS"
     if [ -d /sys/kernel/debug/brcmfmac ]; then
