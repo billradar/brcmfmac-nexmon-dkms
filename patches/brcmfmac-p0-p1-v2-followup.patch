@@ -5,7 +5,7 @@ index dff31bb..8b30161 100644
 @@ -184,10 +184,15 @@ struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *drvr, int ifidx)
  		return NULL;
  	}
-
+ 
 +	/*
 +	 * BCDC RX callers hold RCU while resolving interfaces. Pair these
 +	 * single-copy reads with monitor teardown's WRITE_ONCE() unpublish
@@ -18,12 +18,12 @@ index dff31bb..8b30161 100644
 +	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
 +	if (bsscfgidx >= 0 && bsscfgidx < BRCMF_MAX_IFS)
 +		ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
-
+ 
  	return ifp;
  }
 @@ -803,12 +808,24 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
  	struct brcmf_pub *drvr = ifp->drvr;
-
+ 
  	/*
 -	 * Monitor RX runs concurrently with interface teardown. Unpublish the
 -	 * monitor interface and wait for in-flight RCU readers before the
@@ -50,15 +50,15 @@ index dff31bb..8b30161 100644
 +
  		synchronize_rcu();
  	}
-
+ 
 @@ -829,6 +846,7 @@ static int brcmf_net_mon_open(struct net_device *ndev)
  	struct brcmf_pub *drvr = ifp->drvr;
  	u32 monitor;
  	int err;
 +	int rollback_err;
-
+ 
  	brcmf_dbg(TRACE, "Enter\n");
-
+ 
 @@ -863,10 +881,25 @@ static int brcmf_net_mon_open(struct net_device *ndev)
  	 * unassociated/foreign traffic; without promiscuous mode the D11 MAC
  	 * silently drops everything that isn't for our own (nonexistent) BSS. */
@@ -66,7 +66,7 @@ index dff31bb..8b30161 100644
 -	if (err)
 +	if (err) {
  		bphy_err(drvr, "BRCMF_C_SET_PROMISC error (%d)\n", err);
-
+ 
 -	return err;
 +		/* Restore the pre-open state; keep the original error for ndo_open. */
 +		rollback_err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PROMISC, 0);
@@ -85,12 +85,12 @@ index dff31bb..8b30161 100644
 +
 +	return 0;
  }
-
+ 
  static int brcmf_net_mon_stop(struct net_device *ndev)
 @@ -1100,18 +1133,9 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
  		if (ifp->ndev == ndev_global)
  			ndev_global = NULL;
-
+ 
 -		/*
 -		 * Stop new SDIO/BCDC RX lookups before monitor teardown. The
 -		 * receive path holds an RCU read lock while resolving ifidx and
