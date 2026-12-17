@@ -89,3 +89,10 @@ Before revising this patch, audit the complete lifetime of `ifp` through RX deli
 - The stock in-tree driver and firmware remain untouched.
 - No Monitor Mode runtime behavior is claimed.
 - Firmware identity must still be tied to the exact requested firmware alias and its resolved file, not inferred from a similarly named firmware image.
+
+
+### RX lifetime details that constrain a fix
+
+- `brcmf_rx_event()` calls `brcmf_fweh_process_skb(..., GFP_KERNEL)` after header parsing. `brcmf_rx_frame()` can also call the event processor with `GFP_KERNEL` when `handle_event` is true. A blanket RCU read lock around the whole RX dispatch would therefore need to be checked against sleepable paths; it must not be assumed safe.
+- `brcmf_proto_rxreorder()` dispatches to `brcmf_fws_rxreorder()`. The reorder helper can retain skb pointers in per-flow `rfi->pktslots[]` and deliver them on a later packet. It does not retain the `ifp` pointer itself, but `eth_type_trans()` has already associated the skb with the netdev. Any netdev-reference design must account for skb ownership while packets remain queued, and must verify flow-delete/teardown ordering before releasing references.
+- The safe fix is therefore not simply “add `rcu_read_lock()` to `brcmf_rx_frame()`”. First define exactly where the interface/netdev reference is acquired, how it survives every later dereference and any queued skb, and where it is released on every success/error/drop path.
