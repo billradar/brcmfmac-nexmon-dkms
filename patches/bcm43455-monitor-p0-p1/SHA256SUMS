@@ -1,3 +1,2 @@
-1601e88d5a783a8ee09ae7a12ab348f39781e89de3226fa473bedfa2f1416145  brcmfmac-p0-p1-combined.patch
 7ab8fd90dc517d4abf251c2a3617cb77dd220e2de3d26b959ac9a5ff6a730ee4  brcmfmac-p0-monitor-lifecycle.patch
 e5b52c12048bf258857d24586e00c56fe67215d0f967aa896e61a5482def87b2  brcmfmac-p1-sdio-bcdc-rx.patch
