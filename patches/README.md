@@ -28,6 +28,40 @@ The module and build metadata are written to the same output directory.
 
 The incremental patch is `brcmfmac-p0-p1-v2-followup.patch`. Verify it with `SHA256SUMS`. It applies only on top of the existing P0+P1 candidate and must not be applied to a clean source tree.
 
+## Exact 7.45.265 firmware-only build
+
+The target collector confirmed stock firmware SHA-256
+`d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3`.
+The pinned Nexmon commit contains the matching
+`firmwares/bcm43455c0/7_45_265` and
+`patches/bcm43455c0/7_45_265/nexmon` trees.
+
+Run the isolated firmware-only builder as a normal user:
+
+```sh
+bash scripts/build-bcm43455-7.45.265-firmware.sh
+```
+
+It verifies the pinned submodule and exact base-image SHA-256, creates a temporary
+Git worktree, builds Nexmon tools and the 7.45.265 firmware patch, then verifies
+the output size and `nexmon.org` version marker. The artifact and report are
+written under `build-target/firmware-7.45.265/`.
+
+This script does **not** install firmware, change update-alternatives, unload or
+load modules, sign anything, or reboot. The stock firmware remains selected.
+The 7.45.265 source port's `wlc_monitor_amsdu_patch` is part of the patch and
+must not be removed; the pinned upstream progress notes report it is required
+for stable channel hopping under A-MSDU traffic.
+
+## Current RCU status
+
+The P0/P1-v2 follow-up is **blocked from installation/loading**. Static review
+found that the BCDC RX reader does not enter the RCU read-side critical section
+assumed by its `synchronize_rcu()` cleanup. Do not run the P0/P1-v2 apply/build
+runner as a path to runtime testing until that lifetime design is corrected.
+Use the unmodified pinned candidate for firmware-only build work; keep the
+driver compile-only until its lifecycle and module-transition review is complete.
+
 ## Safety boundary
 
 The previous `b73d3449...` module hash belongs to the pre-v2 P0/P1 build and is **not** evidence that this follow-up compiled. The runner is compile-only: no install, unload, depmod, signing, or load; no firmware replacement. Runtime testing requires a separate review and rollback plan.
