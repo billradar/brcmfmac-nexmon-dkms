@@ -15,6 +15,11 @@ index 8ab5985..53f404d 100644
  	if (err) {
  		brcmf_err("Registering netdevice failed\n");
 -		goto fail;
++		/*
++		 * The firmware interface is already in drvr->iflist and owns
++		 * this vif. Remove it through the normal teardown path instead
++		 * of freeing vif alone and leaving ifp->vif dangling.
++		 */
 +		brcmf_remove_interface(ifp, true);
 +		return ERR_PTR(err);
  	}
@@ -23,6 +28,10 @@ index 8ab5985..53f404d 100644
 -	//Try to change the ndev to be flagged with "monitor mode"  before going on
 -	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
 -	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
++	/*
++	 * The RX completion path uses this pointer to route raw 802.11
++	 * frames to the monitor netdev. Publish only after setup succeeds.
++	 */
 +	rcu_assign_pointer(cfg->pub->mon_if, ifp);
  
  	return &ifp->vif->wdev;
@@ -44,6 +53,11 @@ index 6b7ea58..dff31bb 100644
  	brcmf_dbg(DATA, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
  
 -	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	/*
++	 * BCDC/SDIO delivers monitor frames through the normal RX frame
++	 * path. Keep the ifidx lookup and monitor-netdev access inside the
++	 * same RCU read-side section used by monitor teardown.
++	 */
 +	rcu_read_lock();
 +	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
 +		rcu_read_unlock();
@@ -66,16 +80,17 @@ index 6b7ea58..dff31bb 100644
  	brcmf_dbg(EVENT, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
  
 -	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	/* The monitor ifidx may be unpublished while the RX queue drains. */
 +	rcu_read_lock();
 +	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
 +		rcu_read_unlock();
  		return;
 +	}
- 
--	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
++
 +	skb->protocol = eth_type_trans(skb, ifp->ndev);
 +	rcu_read_unlock();
-+
+ 
+-	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
 +	brcmf_fweh_process_skb(drvr, skb, 0, GFP_KERNEL);
  	brcmu_pkt_buf_free_skb(skb);
  }
@@ -87,6 +102,11 @@ index 6b7ea58..dff31bb 100644
 +	struct brcmf_if *ifp = netdev_priv(ndev);
 +	struct brcmf_pub *drvr = ifp->drvr;
 +
++	/*
++	 * Monitor RX runs concurrently with interface teardown. Unpublish the
++	 * monitor interface and wait for in-flight RCU readers before the
++	 * netdev private data can be freed.
++	 */
 +	if (rcu_access_pointer(drvr->mon_if) == ifp) {
 +		rcu_assign_pointer(drvr->mon_if, NULL);
 +		synchronize_rcu();
@@ -102,6 +122,7 @@ index 6b7ea58..dff31bb 100644
 +	ndev->needed_headroom += drvr->hdrlen;
 +	ndev->ethtool_ops = &brcmf_ethtool_ops;
 +
++	/* Match the setup performed for the primary/AP netdev. */
 +	eth_hw_addr_set(ndev, ifp->mac_addr);
 +	dev_net_set(ndev, wiphy_net(cfg_to_wiphy(drvr->config)));
  
@@ -120,10 +141,17 @@ index 6b7ea58..dff31bb 100644
  }
  
  void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
+ {
 @@ -1053,6 +1100,18 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
  		if (ifp->ndev == ndev_global)
  			ndev_global = NULL;
  
++		/*
++		 * Stop new SDIO/BCDC RX lookups before monitor teardown. The
++		 * receive path holds an RCU read lock while resolving ifidx and
++		 * delivering monitor frames; brcmf_net_detach() clears mon_if
++		 * and waits for those readers before unregistering the netdev.
++		 */
 +		if (rcu_access_pointer(drvr->mon_if) == ifp) {
 +			drvr->iflist[bsscfgidx] = NULL;
 +			if (drvr->if2bss[ifidx] == bsscfgidx)
@@ -134,6 +162,7 @@ index 6b7ea58..dff31bb 100644
  	} else {
  		/* Only p2p device interfaces which get dynamically created
 @@ -1561,10 +1620,11 @@ void brcmf_detach(struct device *dev)
+ 
  	brcmf_fweh_detach(drvr);
  	brcmf_proto_detach(drvr);
  
@@ -141,8 +170,11 @@ index 6b7ea58..dff31bb 100644
 -		brcmf_net_detach(drvr->mon_if->ndev, false);
 -		drvr->mon_if = NULL;
 -	}
-+	/* The monitor interface is detached through the normal iflist teardown. */
++	/*
++	 * A monitor interface is tracked in drvr->iflist like every other
++	 * firmware interface. brcmf_net_detach() clears mon_if while the
++	 * interface list is drained above; do not detach it a second time.
++	 */
  
  	if (drvr->config) {
  		brcmf_p2p_detach(&drvr->config->p2p);
- 		brcmf_cfg80211_detach(drvr->config);

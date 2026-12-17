@@ -15,6 +15,11 @@ index 6f4720e..dff31bb 100644
  	brcmf_dbg(DATA, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
  
 -	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	/*
++	 * BCDC/SDIO delivers monitor frames through the normal RX frame
++	 * path. Keep the ifidx lookup and monitor-netdev access inside the
++	 * same RCU read-side section used by monitor teardown.
++	 */
 +	rcu_read_lock();
 +	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
 +		rcu_read_unlock();
@@ -37,6 +42,7 @@ index 6f4720e..dff31bb 100644
  	brcmf_dbg(EVENT, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
  
 -	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	/* The monitor ifidx may be unpublished while the RX queue drains. */
 +	rcu_read_lock();
 +	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
 +		rcu_read_unlock();
@@ -55,6 +61,12 @@ index 6f4720e..dff31bb 100644
  		if (ifp->ndev == ndev_global)
  			ndev_global = NULL;
  
++		/*
++		 * Stop new SDIO/BCDC RX lookups before monitor teardown. The
++		 * receive path holds an RCU read lock while resolving ifidx and
++		 * delivering monitor frames; brcmf_net_detach() clears mon_if
++		 * and waits for those readers before unregistering the netdev.
++		 */
 +		if (rcu_access_pointer(drvr->mon_if) == ifp) {
 +			drvr->iflist[bsscfgidx] = NULL;
 +			if (drvr->if2bss[ifidx] == bsscfgidx)
