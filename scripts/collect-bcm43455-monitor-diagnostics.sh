@@ -31,6 +31,13 @@ run() {
     run dkms --version
     run readlink -f "/lib/modules/$(uname -r)/build"
     run test -e "/lib/modules/$(uname -r)/build/Module.symvers"
+    if [ -r /proc/config.gz ]; then
+        printf '\\n--- kernel config (/proc/config.gz) ---\\n'
+        zcat /proc/config.gz | grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' || true
+    elif [ -r "/boot/config-$(uname -r)" ]; then
+        printf '\\n--- kernel config (/boot/config-$(uname -r)) ---\\n'
+        grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' "/boot/config-$(uname -r)" || true
+    fi
 
     section "WIRELESS INTERFACES"
     run iw dev
