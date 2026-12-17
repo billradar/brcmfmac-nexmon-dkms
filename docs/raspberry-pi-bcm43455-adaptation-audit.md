@@ -11,11 +11,11 @@ Status: source audit only; no driver behavior has been changed or claimed to wor
 - Compiler: GCC 14.2
 - DKMS: 3.2.2
 - Wi-Fi: BCM43455C0, SDIO device `02D0:A9A6` on `mmc1`
-- Firmware: `cyfmac43455-sdio-standard.bin`
-- Firmware version: 7.45.265; FWID `01-b677b91b`; build date 2023-08-29
-- Firmware SHA-256: `d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3`
-- Current runtime `iw phy` does not advertise monitor mode.
-- Active modules include `brcmfmac`, `brcmfmac_cyw`, `brcmutil`, and `cfg80211`.
+- Runtime firmware reported by `ethtool` and kernel log: version 7.45.265; FWID `01-b677b91b`; build date 2023-08-29. The kernel requests the firmware alias `brcm/brcmfmac43455-sdio`; the collector found a matching Cypress standard image (`cyfmac43455-sdio-standard.bin`, SHA-256 `d608f866582519c0a28d86db43040f4f1b98dd1d153e72e9752586546b4a36c3`) but did not prove the resolved symlink/path. Treat the runtime FWID as authoritative and resolve the firmware symlink on the next collection.
+- Firmware strings in the Cypress minimal and standard images include `wlc_monitor_attach`; this is a static string clue, not proof of a supported or enabled runtime monitor path.
+- Current runtime `iw phy` does not advertise monitor mode; supported interface modes omit `monitor`, and supported RX frame types are listed only for managed/AP/P2P modes.
+- The active modules are the distribution's in-tree `brcmfmac`, `brcmfmac_cyw`, `brcmutil`, and `cfg80211`; `modinfo brcmfmac` resolves under `/lib/modules/6.18.67+rpt-rpi-v8/kernel/...`, not to the experimental repository build.
+- The target has matching kernel headers and `Module.symvers`; the collector's debugfs probe found no `/sys/kernel/debug/brcmfmac` directory, so no runtime firmware capability dump was collected.
 
 ## Confirmed source-level blockers in the fork baseline
 
@@ -49,12 +49,13 @@ With `NEXMON_MON_IF`, `brcmf_setup_ifmodes()` unconditionally sets `mon_flag = t
 
 1. Preserve `kali/master` as the imported upstream baseline; develop on `development`.
 2. Build the unmodified fork against the exact 6.18.67 Raspberry Pi kernel first. Record module vermagic, dependencies, and load/unload behavior.
-3. Run `bash scripts/collect-bcm43455-monitor-diagnostics.sh` as root to collect the target's kernel config, firmware identity/hash, debugfs firmware capabilities, module state, and filtered kernel log. The collector is read-only and does not capture packet payloads.
-4. Add instrumentation-only diagnostics around IF_ADD/IF_DEL, monitor open/stop, and SDIO RX channel/offset/frame classification. Avoid logging packet payloads or sensitive traffic.
-5. Verify the firmware `cap` iovar and monitor-related iovars/commands on the target. Firmware strings such as `wlc_monitor_attach` are clues, not proof of runtime support.
-6. Capture controlled SDIO RX metadata (channel, data offset, lengths, glom/subframe classification) while the device receives ordinary traffic and while monitor mode is requested. Determine whether monitor traffic arrives on the monitor VIF's BCDC ifidx and record only bounded metadata, not payloads.
-7. Only then implement the minimal correct SDIO raw-frame path and radiotap format, with bounds checks and skb ownership verified.
-8. Add build CI for Raspberry Pi kernel headers and a hardware test checklist. Do not install the experimental module over the active system driver without a tested rollback path.
+3. The first diagnostic collection is complete. It confirms the stock runtime does not advertise monitor mode, identifies the active firmware FWID, and shows that brcmfmac debugfs data is unavailable. Improve the collector to report symlink targets for firmware files and include `CONFIG_BRCMDBG`/debugfs config.
+4. Build the repository's current `development` source against the exact 6.18.67 Raspberry Pi headers in an isolated build directory; do not install or replace the in-tree driver. Record compile output, vermagic, and module dependencies.
+5. Add instrumentation-only diagnostics around IF_ADD/IF_DEL, monitor open/stop, and SDIO RX channel/offset/frame classification. Avoid logging packet payloads or sensitive traffic.
+6. Verify the firmware `cap` iovar and monitor-related iovars/commands on the target. Firmware strings such as `wlc_monitor_attach` are clues, not proof of runtime support.
+7. Only if a monitor VIF can be created safely, capture controlled SDIO RX metadata (channel, data offset, lengths, glom/subframe classification). Determine whether monitor traffic arrives on the monitor VIF's BCDC ifidx and record only bounded metadata, not payloads.
+8. Only then implement the minimal correct SDIO raw-frame path and radiotap format, with bounds checks and skb ownership verified.
+9. Add build CI for Raspberry Pi kernel headers and a hardware test checklist. Do not install the experimental module over the active system driver without a tested rollback path.
 
 ## Acceptance criteria
 
