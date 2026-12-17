@@ -23,7 +23,7 @@ Status: source audit only; no driver behavior has been changed or claimed to wor
 
 `core.h` has `struct brcmf_pub::mon_if`. The MSGBUF receive handler uses this pointer for packets marked `BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11`, and teardown checks it. In the audited source tree, no assignment to `drvr->mon_if` was found.
 
-The Nexmon `brcmf_mon_add_vif()` allocates a monitor VIF and waits for `BRCMF_E_IF_ADD`. The event handler sets `ifp->vif`, `vif->ifp`, and the netdev's wireless_dev, but does not set `drvr->mon_if`. Therefore the MSGBUF raw-802.11 receive path cannot resolve the monitor interface as written.
+The Nexmon `brcmf_mon_add_vif()` allocates a monitor VIF and waits for `BRCMF_E_IF_ADD`. The event handler sets `ifp->vif`, `vif->ifp`, and the netdev's wireless_dev, but the imported baseline did not set `drvr->mon_if`. The `development` branch now sets `drvr->mon_if` after successful netdev registration and rejects a second monitor VIF; `brcmf_del_if()` clears the pointer before detaching the interface. This repairs the missing MSGBUF target pointer at source level, but it has not yet been compiled or hardware-tested, and concurrent RX-versus-delete lifetime safety still needs review. It does not by itself add an SDIO/BCDC RX path.
 
 ### 2. The target's BCDC/SDIO receive path has no raw-802.11 delivery path
 
@@ -49,11 +49,12 @@ With `NEXMON_MON_IF`, `brcmf_setup_ifmodes()` unconditionally sets `mon_flag = t
 
 1. Preserve `kali/master` as the imported upstream baseline; develop on `development`.
 2. Build the unmodified fork against the exact 6.18.67 Raspberry Pi kernel first. Record module vermagic, dependencies, and load/unload behavior.
-3. Add instrumentation-only diagnostics around firmware capability query, IF_ADD/IF_DEL, monitor open/stop, and SDIO RX channel/offset/frame classification. Avoid logging packet payloads or sensitive traffic.
-4. Verify the firmware `cap` iovar and monitor-related iovars/commands on the target. Firmware strings such as `wlc_monitor_attach` are clues, not proof of runtime support.
-5. Capture controlled SDIO RX metadata (channel, data offset, lengths, glom/subframe classification) while the device receives ordinary traffic and while monitor mode is requested. Do not dump credentials or full user traffic.
-6. Only then implement the minimal correct SDIO raw-frame path, monitor VIF lifecycle and radiotap format, with bounds checks and skb ownership verified.
-7. Add build CI for Raspberry Pi kernel headers and a hardware test checklist. Do not install the experimental module over the active system driver without a tested rollback path.
+3. Run `bash scripts/collect-bcm43455-monitor-diagnostics.sh` as root to collect the target's kernel config, firmware identity/hash, debugfs firmware capabilities, module state, and filtered kernel log. The collector is read-only and does not capture packet payloads.
+4. Add instrumentation-only diagnostics around IF_ADD/IF_DEL, monitor open/stop, and SDIO RX channel/offset/frame classification. Avoid logging packet payloads or sensitive traffic.
+5. Verify the firmware `cap` iovar and monitor-related iovars/commands on the target. Firmware strings such as `wlc_monitor_attach` are clues, not proof of runtime support.
+6. Capture controlled SDIO RX metadata (channel, data offset, lengths, glom/subframe classification) while the device receives ordinary traffic and while monitor mode is requested. Determine whether monitor traffic arrives on the monitor VIF's BCDC ifidx and record only bounded metadata, not payloads.
+7. Only then implement the minimal correct SDIO raw-frame path and radiotap format, with bounds checks and skb ownership verified.
+8. Add build CI for Raspberry Pi kernel headers and a hardware test checklist. Do not install the experimental module over the active system driver without a tested rollback path.
 
 ## Acceptance criteria
 
