@@ -1,0 +1,4 @@
+[submodule "vendor/nexmon"]
+	path = vendor/nexmon
+	url = https://github.com/jayofelony/nexmon.git
+	branch = dev
