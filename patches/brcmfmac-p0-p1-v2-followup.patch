@@ -1,0 +1,110 @@
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/core.c b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+index dff31bb..8b30161 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -184,10 +184,15 @@ struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *drvr, int ifidx)
+ 		return NULL;
+ 	}
+ 
++	/*
++	 * BCDC RX callers hold RCU while resolving interfaces. Pair these
++	 * single-copy reads with monitor teardown's WRITE_ONCE() unpublish
++	 * operations; the RX grace period keeps resolved interfaces alive.
++	 */
+ 	ifp = NULL;
+-	bsscfgidx = drvr->if2bss[ifidx];
+-	if (bsscfgidx >= 0)
+-		ifp = drvr->iflist[bsscfgidx];
++	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
++	if (bsscfgidx >= 0 && bsscfgidx < BRCMF_MAX_IFS)
++		ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
+ 
+ 	return ifp;
+ }
+@@ -803,12 +808,24 @@ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 
+ 	/*
+-	 * Monitor RX runs concurrently with interface teardown. Unpublish the
+-	 * monitor interface and wait for in-flight RCU readers before the
+-	 * netdev private data can be freed.
++	 * Monitor RX can resolve this interface through the BCDC ifidx tables
++	 * before mon_if is published (for example, if netdev registration
++	 * fails after the firmware has created the interface). Unpublish both
++	 * lookup entries first, clear the optional MSGBUF monitor pointer, and
++	 * wait for every in-flight RX reader before unregistering/freeing ndev.
+ 	 */
+-	if (rcu_access_pointer(drvr->mon_if) == ifp) {
+-		rcu_assign_pointer(drvr->mon_if, NULL);
++	if (ifp->vif && ifp->vif->wdev.iftype == NL80211_IFTYPE_MONITOR) {
++		if (ifp->bsscfgidx >= 0 && ifp->bsscfgidx < BRCMF_MAX_IFS &&
++		    READ_ONCE(drvr->iflist[ifp->bsscfgidx]) == ifp)
++			WRITE_ONCE(drvr->iflist[ifp->bsscfgidx], NULL);
++
++		if (ifp->ifidx >= 0 && ifp->ifidx < BRCMF_MAX_IFS &&
++		    READ_ONCE(drvr->if2bss[ifp->ifidx]) == ifp->bsscfgidx)
++			WRITE_ONCE(drvr->if2bss[ifp->ifidx], BRCMF_BSSIDX_INVALID);
++
++		if (rcu_access_pointer(drvr->mon_if) == ifp)
++			rcu_assign_pointer(drvr->mon_if, NULL);
++
+ 		synchronize_rcu();
+ 	}
+ 
+@@ -829,6 +846,7 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 	u32 monitor;
+ 	int err;
++	int rollback_err;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+@@ -863,10 +881,25 @@ static int brcmf_net_mon_open(struct net_device *ndev)
+ 	 * unassociated/foreign traffic; without promiscuous mode the D11 MAC
+ 	 * silently drops everything that isn't for our own (nonexistent) BSS. */
+ 	err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PROMISC, 1);
+-	if (err)
++	if (err) {
+ 		bphy_err(drvr, "BRCMF_C_SET_PROMISC error (%d)\n", err);
+ 
+-	return err;
++		/* Restore the pre-open state; keep the original error for ndo_open. */
++		rollback_err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_PROMISC, 0);
++		if (rollback_err)
++			bphy_err(drvr, "BRCMF_C_SET_PROMISC rollback failed (%d)\n",
++				 rollback_err);
++
++		rollback_err = brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_MONITOR,
++						     MONITOR_DISABLED);
++		if (rollback_err)
++			bphy_err(drvr, "BRCMF_C_SET_MONITOR rollback failed (%d)\n",
++				 rollback_err);
++
++		return err;
++	}
++
++	return 0;
+ }
+ 
+ static int brcmf_net_mon_stop(struct net_device *ndev)
+@@ -1100,18 +1133,9 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+ 		if (ifp->ndev == ndev_global)
+ 			ndev_global = NULL;
+ 
+-		/*
+-		 * Stop new SDIO/BCDC RX lookups before monitor teardown. The
+-		 * receive path holds an RCU read lock while resolving ifidx and
+-		 * delivering monitor frames; brcmf_net_detach() clears mon_if
+-		 * and waits for those readers before unregistering the netdev.
++		/* brcmf_net_detach() unpublishes monitor lookup state before RCU
++		 * synchronization, including the not-yet-published failure path.
+ 		 */
+-		if (rcu_access_pointer(drvr->mon_if) == ifp) {
+-			drvr->iflist[bsscfgidx] = NULL;
+-			if (drvr->if2bss[ifidx] == bsscfgidx)
+-				drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+-		}
+-
+ 		brcmf_net_detach(ifp->ndev, locked);
+ 	} else {
+ 		/* Only p2p device interfaces which get dynamically created
