@@ -1,0 +1,148 @@
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c b/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
+index 8ab5985..53f404d 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
+@@ -698,16 +698,28 @@ static struct wireless_dev *brcmf_mon_add_vif(struct wiphy *wiphy, const char *n
+ 	}
+ 
+ 	strncpy(ifp->ndev->name, name, sizeof(ifp->ndev->name) - 1);
++
++	/* Configure the monitor type before the netdev is registered. */
++	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
++	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
++
+ 	err = brcmf_net_mon_attach(ifp);
+ 	if (err) {
+ 		brcmf_err("Registering netdevice failed\n");
+-		goto fail;
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
+ 	}
+ 
+-
+-	//Try to change the ndev to be flagged with "monitor mode"  before going on
+-	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+-	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
++	rcu_assign_pointer(cfg->pub->mon_if, ifp);
+ 
+ 	return &ifp->vif->wdev;
+ 
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/core.c b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+index 6b7ea58..dff31bb 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -587,7 +587,6 @@ static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
+ 		return -ENODATA;
+ 	}
+ 
+-	skb->protocol = eth_type_trans(skb, (*ifp)->ndev);
+ 	return 0;
+ }
+ 
+@@ -600,8 +599,25 @@ void brcmf_rx_frame(struct device *dev, struct sk_buff *skb, bool handle_event,
+ 
+ 	brcmf_dbg(DATA, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
+-	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	rcu_read_lock();
++	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
++		rcu_read_unlock();
+ 		return;
++	}
++
++	if (ifp->vif && ifp->vif->wdev.iftype == NL80211_IFTYPE_MONITOR) {
++		brcmf_netif_mon_rx(ifp, skb);
++		rcu_read_unlock();
++		return;
++	}
++	rcu_read_unlock();
++
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
+ 
+ 	if (brcmf_proto_is_reorder_skb(skb)) {
+ 		brcmf_proto_rxreorder(ifp, skb);
+@@ -625,10 +641,17 @@ void brcmf_rx_event(struct device *dev, struct sk_buff *skb)
+ 
+ 	brcmf_dbg(EVENT, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
+-	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	rcu_read_lock();
++	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
++		rcu_read_unlock();
+ 		return;
++	}
+ 
+-	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
++	rcu_read_unlock();
++
++	brcmf_fweh_process_skb(drvr, skb, 0, GFP_KERNEL);
+ 	brcmu_pkt_buf_free_skb(skb);
+ }
+ 
+@@ -776,6 +799,19 @@ fail:
+ 
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
++	struct brcmf_if *ifp = netdev_priv(ndev);
++	struct brcmf_pub *drvr = ifp->drvr;
++
++	if (rcu_access_pointer(drvr->mon_if) == ifp) {
++		rcu_assign_pointer(drvr->mon_if, NULL);
++		synchronize_rcu();
++	}
++
+ 	if (ndev->reg_state == NETREG_REGISTERED) {
+ 		if (locked)
+ 			cfg80211_unregister_netdevice(ndev);
+@@ -868,12 +904,23 @@ int brcmf_net_mon_attach(struct brcmf_if *ifp)
+ 
+ 	ndev = ifp->ndev;
+ 	ndev->netdev_ops = &brcmf_netdev_ops_mon;
++	ndev->needed_headroom += drvr->hdrlen;
++	ndev->ethtool_ops = &brcmf_ethtool_ops;
++
++	eth_hw_addr_set(ndev, ifp->mac_addr);
++	dev_net_set(ndev, wiphy_net(cfg_to_wiphy(drvr->config)));
+ 
+ 	err = cfg80211_register_netdevice(ndev);
+-	if (err)
++	if (err) {
+ 		bphy_err(drvr, "Failed to register %s device\n", ndev->name);
++		return err;
++	}
+ 
+-	return err;
++	netif_carrier_off(ndev);
++	ndev->priv_destructor = brcmf_cfg80211_free_netdev;
++
++	return 0;
+ }
+ 
+ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
+@@ -1053,6 +1100,18 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+ 		if (ifp->ndev == ndev_global)
+ 			ndev_global = NULL;
+ 
++		if (rcu_access_pointer(drvr->mon_if) == ifp) {
++			drvr->iflist[bsscfgidx] = NULL;
++			if (drvr->if2bss[ifidx] == bsscfgidx)
++				drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
++		}
++
+ 		brcmf_net_detach(ifp->ndev, locked);
+ 	} else {
+ 		/* Only p2p device interfaces which get dynamically created
+@@ -1561,10 +1620,11 @@ void brcmf_detach(struct device *dev)
+ 	brcmf_fweh_detach(drvr);
+ 	brcmf_proto_detach(drvr);
+ 
+-	if (drvr->mon_if) {
+-		brcmf_net_detach(drvr->mon_if->ndev, false);
+-		drvr->mon_if = NULL;
+-	}
++	/* The monitor interface is detached through the normal iflist teardown. */
+ 
+ 	if (drvr->config) {
+ 		brcmf_p2p_detach(&drvr->config->p2p);
+ 		brcmf_cfg80211_detach(drvr->config);

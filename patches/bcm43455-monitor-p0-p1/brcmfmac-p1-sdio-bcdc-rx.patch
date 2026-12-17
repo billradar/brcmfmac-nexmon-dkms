@@ -1,0 +1,66 @@
+diff --git a/patches/driver/brcmfmac_6.18.y-nexmon/core.c b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+index 6f4720e..dff31bb 100644
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -587,7 +587,6 @@ static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
+ 		return -ENODATA;
+ 	}
+ 
+-	skb->protocol = eth_type_trans(skb, (*ifp)->ndev);
+ 	return 0;
+ }
+ 
+@@ -600,8 +599,25 @@ void brcmf_rx_frame(struct device *dev, struct sk_buff *skb, bool handle_event,
+ 
+ 	brcmf_dbg(DATA, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
+-	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	rcu_read_lock();
++	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
++		rcu_read_unlock();
+ 		return;
++	}
++
++	if (ifp->vif && ifp->vif->wdev.iftype == NL80211_IFTYPE_MONITOR) {
++		brcmf_netif_mon_rx(ifp, skb);
++		rcu_read_unlock();
++		return;
++	}
++	rcu_read_unlock();
++
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
+ 
+ 	if (brcmf_proto_is_reorder_skb(skb)) {
+ 		brcmf_proto_rxreorder(ifp, skb);
+@@ -625,10 +641,17 @@ void brcmf_rx_event(struct device *dev, struct sk_buff *skb)
+ 
+ 	brcmf_dbg(EVENT, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
+-	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
++	rcu_read_lock();
++	if (brcmf_rx_hdrpull(drvr, skb, &ifp)) {
++		rcu_read_unlock();
+ 		return;
++	}
++
++	skb->protocol = eth_type_trans(skb, ifp->ndev);
++	rcu_read_unlock();
+ 
+-	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
++	brcmf_fweh_process_skb(drvr, skb, 0, GFP_KERNEL);
+ 	brcmu_pkt_buf_free_skb(skb);
+ }
+ 
+@@ -1077,6 +1100,18 @@ static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+ 		if (ifp->ndev == ndev_global)
+ 			ndev_global = NULL;
+ 
++		if (rcu_access_pointer(drvr->mon_if) == ifp) {
++			drvr->iflist[bsscfgidx] = NULL;
++			if (drvr->if2bss[ifidx] == bsscfgidx)
++				drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
++		}
++
+ 		brcmf_net_detach(ifp->ndev, locked);
+ 	} else {
+ 		/* Only p2p device interfaces which get dynamically created

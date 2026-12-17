@@ -1,0 +1,158 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.h
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.h
+@@ -11,8 +11,9 @@
+ #define BRCMFMAC_CORE_H
+ 
+ #include <linux/version.h>
+ #include <linux/timer.h>
++#include <linux/rcupdate.h>
+ #include <net/cfg80211.h>
+ #include "fweh.h"
+ 
+ /* timer_container_of()/timer_delete_sync() replaced from_timer()/
+@@ -125,9 +126,9 @@
+ 	struct mac_address addresses[BRCMF_MAX_IFS];
+ 
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+-	struct brcmf_if *mon_if;
++	struct brcmf_if __rcu *mon_if;
+ 
+ 	struct mutex proto_block;
+ 	unsigned char proto_buf[BRCMF_DCMD_MAXLEN];
+ 
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -775,8 +775,21 @@
+ }
+ 
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
++	struct brcmf_if *ifp = netdev_priv(ndev);
++	struct brcmf_pub *drvr = ifp->drvr;
++
++	/*
++	 * Monitor RX runs concurrently with interface teardown. Unpublish the
++	 * monitor interface and wait for in-flight RCU readers before the
++	 * netdev private data can be freed.
++	 */
++	if (rcu_access_pointer(drvr->mon_if) == ifp) {
++		rcu_assign_pointer(drvr->mon_if, NULL);
++		synchronize_rcu();
++	}
++
+ 	if (ndev->reg_state == NETREG_REGISTERED) {
+ 		if (locked)
+ 			cfg80211_unregister_netdevice(ndev);
+ 		else
+@@ -867,14 +880,25 @@
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	ndev = ifp->ndev;
+ 	ndev->netdev_ops = &brcmf_netdev_ops_mon;
++	ndev->needed_headroom += drvr->hdrlen;
++	ndev->ethtool_ops = &brcmf_ethtool_ops;
++
++	/* Match the setup performed for the primary/AP netdev. */
++	eth_hw_addr_set(ndev, ifp->mac_addr);
++	dev_net_set(ndev, wiphy_net(cfg_to_wiphy(drvr->config)));
+ 
+ 	err = cfg80211_register_netdevice(ndev);
+-	if (err)
++	if (err) {
+ 		bphy_err(drvr, "Failed to register %s device\n", ndev->name);
+-
+-	return err;
++		return err;
++	}
++
++	netif_carrier_off(ndev);
++	ndev->priv_destructor = brcmf_cfg80211_free_netdev;
++
++	return 0;
+ }
+ 
+ void brcmf_net_setcarrier(struct brcmf_if *ifp, bool on)
+ {
+@@ -1560,12 +1584,13 @@
+ 
+ 	brcmf_fweh_detach(drvr);
+ 	brcmf_proto_detach(drvr);
+ 
+-	if (drvr->mon_if) {
+-		brcmf_net_detach(drvr->mon_if->ndev, false);
+-		drvr->mon_if = NULL;
+-	}
++	/*
++	 * A monitor interface is tracked in drvr->iflist like every other
++	 * firmware interface. brcmf_net_detach() clears mon_if while the
++	 * interface list is drained above; do not detach it a second time.
++	 */
+ 
+ 	if (drvr->config) {
+ 		brcmf_p2p_detach(&drvr->config->p2p);
+ 		brcmf_cfg80211_detach(drvr->config);
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
+@@ -697,18 +697,30 @@
+ 		goto fail;
+ 	}
+ 
+ 	strncpy(ifp->ndev->name, name, sizeof(ifp->ndev->name) - 1);
++
++	/* Configure the monitor type before the netdev is registered. */
++	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
++	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
++
+ 	err = brcmf_net_mon_attach(ifp);
+ 	if (err) {
+ 		brcmf_err("Registering monitor device failed\n");
+-		goto fail;
+-	}
+-
+-
+-	//Try to change the ndev to be flagged with "monitor mode" before going on
+-	ifp->ndev->type = ARPHRD_IEEE80211_RADIOTAP;
+-	ifp->ndev->ieee80211_ptr->iftype = NL80211_IFTYPE_MONITOR;
++		/*
++		 * The firmware interface is already in drvr->iflist and owns
++		 * this vif. Remove it through the normal teardown path instead
++		 * of freeing vif alone and leaving ifp->vif dangling.
++		 */
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
++	}
++
++	/*
++	 * The RX completion path uses this pointer to route raw 802.11
++	 * frames to the monitor netdev. Publish only after setup succeeds.
++	 */
++	rcu_assign_pointer(cfg->pub->mon_if, ifp);
+ 
+ 	return &ifp->vif->wdev;
+ 
+  fail:
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/msgbuf.c
+@@ -1174,17 +1174,20 @@
+ 	skb_trim(skb, buflen);
+ 
+ 	if ((flags & BRCMF_MSGBUF_PKT_FLAGS_FRAME_MASK) ==
+ 	    BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11) {
+-		ifp = msgbuf->drvr->mon_if;
++		rcu_read_lock();
++		ifp = rcu_dereference(msgbuf->drvr->mon_if);
+ 
+ 		if (!ifp) {
++			rcu_read_unlock();
+ 			bphy_err(drvr, "Received unexpected monitor pkt\n");
+ 			brcmu_pkt_buf_free_skb(skb);
+ 			return;
+ 		}
+ 
+ 		brcmf_netif_mon_rx(ifp, skb);
++		rcu_read_unlock();
+ 		return;
+ 	}
+ 
+ 	ifp = brcmf_get_ifp(msgbuf->drvr, rx_complete->msg.ifidx);
