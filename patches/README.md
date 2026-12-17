@@ -7,52 +7,27 @@ This is an **incremental patch** for the existing Raspberry Pi worktree where th
 
 ## Fixes
 
-### P0 — monitor teardown before publication
+- **P0:** A monitor VIF can exist in the BCDC `ifidx -> ifp` lookup before `drvr->mon_if` is published. The follow-up removes the BCDC lookup entries even if `mon_if` was never published, clears `mon_if` when it points at the interface, and waits for an RCU grace period before unregistering/freeing the netdev. `brcmf_get_ifp()` uses single-copy reads paired with those unpublish writes.
+- **P1:** If `BRCMF_C_SET_MONITOR` succeeds but `BRCMF_C_SET_PROMISC` fails, the driver best-effort disables promiscuous mode and monitor mode. It logs rollback failures but returns the original open error.
 
-A monitor VIF can exist in the BCDC `ifidx -> ifp` lookup before `drvr->mon_if` is published. If netdev registration then fails, checking only `mon_if == ifp` misses the teardown window.
+## Recommended execution
 
-The follow-up makes `brcmf_net_detach()` identify monitor VIFs by `wdev.iftype`, remove the BCDC lookup entries even if `mon_if` was never published, clear `mon_if` when it points at the interface, and wait for an RCU grace period before unregistering/freeing the netdev. `brcmf_get_ifp()` uses single-copy reads paired with those unpublish writes.
-
-### P1 — monitor-open rollback
-
-If `BRCMF_C_SET_MONITOR` succeeds but `BRCMF_C_SET_PROMISC` fails, the driver now best-effort disables promiscuous mode and monitor mode. It logs rollback failures but returns the original open error.
-
-## Apply on the Raspberry Pi
-
-From the outer repository root:
+From the Raspberry Pi, download the runner and execute it with the repository path. It verifies the pinned submodule, downloads and checks the patch, applies it idempotently, compiles into a new output directory (preserving the earlier candidate), and writes a report file:
 
 ```sh
-cd ~/brcmfmac-nexmon-dkms
-PATCH_URL="https://raw.githubusercontent.com/billradar/brcmfmac-nexmon-dkms/work/bcm43455-nexmon-6.18-candidate/patches"
-curl -fL "$PATCH_URL/brcmfmac-p0-p1-v2-followup.patch" -o /tmp/brcmfmac-p0-p1-v2-followup.patch
-curl -fL "$PATCH_URL/SHA256SUMS" -o /tmp/brcmfmac-p0-p1-v2-SHA256SUMS
-(cd /tmp && sha256sum -c brcmfmac-p0-p1-v2-SHA256SUMS)
-
-cd ~/brcmfmac-nexmon-dkms/vendor/nexmon
-git rev-parse HEAD
-# Must be: 1654e1857766df92086dbfbed5ffd288efc9bd8c
-
-git apply --check /tmp/brcmfmac-p0-p1-v2-followup.patch
-git apply /tmp/brcmfmac-p0-p1-v2-followup.patch
-git diff --check
+curl -fL "https://raw.githubusercontent.com/billradar/brcmfmac-nexmon-dkms/work/bcm43455-nexmon-6.18-candidate/scripts/apply-build-audit-brcmfmac-p0-p1-v2.sh" -o /tmp/apply-build-audit-brcmfmac-p0-p1-v2.sh
+ROOT="$HOME/brcmfmac-nexmon-dkms" JOBS=2 bash /tmp/apply-build-audit-brcmfmac-p0-p1-v2.sh
 ```
 
-If the follow-up patch is already applied, `git apply --reverse --check` should pass; do not apply it again.
+The report is written to:
+`~/brcmfmac-nexmon-dkms/build-target/nexmon-6.18-p0-p1-v2/brcmfmac-p0-p1-v2-audit.txt`
 
-## Compile-only validation
+The module and build metadata are written to the same output directory.
 
-```sh
-cd ~/brcmfmac-nexmon-dkms
-JOBS=2 bash scripts/build-bcm43455-6.18-candidate.sh
-```
+## Manual patch verification
 
-Return the new `build-report.txt`, `modinfo.txt`, and:
-
-```sh
-git -C vendor/nexmon diff --check
-git -C vendor/nexmon diff --stat
-```
+The incremental patch is `brcmfmac-p0-p1-v2-followup.patch`. Verify it with `SHA256SUMS`. It applies only on top of the existing P0+P1 candidate and must not be applied to a clean source tree.
 
 ## Safety boundary
 
-The previous `b73d3449...` module hash belongs to the pre-v2 P0/P1 build and is **not** evidence that this follow-up compiled. Do not install, unload, or load any module, and do not replace firmware. This patch has passed clean apply/reverse checks and static assertions, but still needs a target-kernel compile and separate runtime/rollback review.
+The previous `b73d3449...` module hash belongs to the pre-v2 P0/P1 build and is **not** evidence that this follow-up compiled. The runner is compile-only: no install, unload, depmod, signing, or load; no firmware replacement. Runtime testing requires a separate review and rollback plan.
