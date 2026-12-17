@@ -36,7 +36,7 @@ run() {
         zcat /proc/config.gz | grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_BRCMDBG|CONFIG_DEBUG_FS|CONFIG_CFG80211)=' || true
     elif [ -r "/boot/config-$(uname -r)" ]; then
         printf '\n--- kernel config (/boot/config-$(uname -r)) ---\n'
-        grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' "/boot/config-$(uname -r)" || true
+        grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_BRCMDBG|CONFIG_DEBUG_FS|CONFIG_CFG80211)=' "/boot/config-$(uname -r)" || true
     fi
 
     section "WIRELESS INTERFACES"
