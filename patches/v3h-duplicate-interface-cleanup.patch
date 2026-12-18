@@ -1,0 +1,36 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -1109,21 +1109,21 @@
+ 
+ 	ifp = drvr->iflist[bsscfgidx];
+ 	/*
+-	 * Delete the existing interface before overwriting it
+-	 * in case we missed the BRCMF_E_IF_DEL event.
++	 * Recover a missed IF_DEL through normal protocol/interface teardown.
++	 * Never replace the primary interface or dereference a non-netdev
++	 * P2P object in the duplicate-event path.
+ 	 */
+ 	if (ifp) {
+-		if (ifidx) {
+-			bphy_err(drvr, "ERROR: netdev:%s already exists\n",
+-				 ifp->ndev->name);
+-			netif_stop_queue(ifp->ndev);
+-			brcmf_net_detach(ifp->ndev, false);
+-			drvr->iflist[bsscfgidx] = NULL;
+-		} else {
+-			brcmf_dbg(INFO, "netdev:%s ignore IF event\n",
+-				  ifp->ndev->name);
+-			return ERR_PTR(-EINVAL);
++		if (!ifidx || !bsscfgidx || !ifp->ndev) {
++			brcmf_dbg(INFO, "interface:%s ignore duplicate IF event\n",
++				  brcmf_ifname(ifp));
++			return ERR_PTR(-EBUSY);
+ 		}
++
++		bphy_err(drvr, "interface:%s already exists\n", brcmf_ifname(ifp));
++		brcmf_remove_interface(ifp, false);
++		if (READ_ONCE(drvr->iflist[bsscfgidx]))
++			return ERR_PTR(-EBUSY);
+ 	}
+ 
+ 	if (!drvr->settings->p2p_enable && is_p2pdev) {
