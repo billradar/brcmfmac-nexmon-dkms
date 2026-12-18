@@ -126,6 +126,13 @@ PYIP
     printf 'Enter your authorized test Wi-Fi SSID: '
     IFS= read -r SSID
     [[ -n "$SSID" ]] || exit 2
+    printf 'Wi-Fi security (open or wpa-psk): '
+    IFS= read -r WIFI_SECURITY
+    case "$WIFI_SECURITY" in
+        open) SECURITY_ARGS=() ;;
+        wpa-psk) SECURITY_ARGS=(wifi-sec.key-mgmt wpa-psk wifi-sec.psk-flags 2) ;;
+        *) echo "ASSOCIATION=BLOCKED: unsupported security selection" >&2; exit 2 ;;
+    esac
     CON_UUID=$(cat /proc/sys/kernel/random/uuid)
 fi
 # Use a root-owned temporary copy; insmod reads verified bytes, not a mutable
@@ -290,8 +297,8 @@ if ((ASSOC)); then
     mark association_start
     nmcli connection add save no type wifi ifname wlan0 \
         con-name "brcmfmac-test-$CON_UUID" connection.uuid "$CON_UUID" \
-        ssid "$SSID" connection.autoconnect no wifi-sec.key-mgmt wpa-psk \
-        wifi-sec.psk-flags 2 ipv4.method auto ipv4.never-default yes \
+        ssid "$SSID" connection.autoconnect no "${SECURITY_ARGS[@]}" \
+        ipv4.method auto ipv4.never-default yes \
         ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes \
         ipv4.route-metric 60000 ipv6.method disabled >/dev/null
     timeout --foreground -k 5s 65s nmcli --ask --wait 45 connection up uuid "$CON_UUID"
