@@ -21,6 +21,7 @@ PATCHES = [
     ("v3e-rx-reorder-window.patch", "092b3b31a738f6797f4345f81acb68ad8a9463895116a29a46d6c531c684ab1f"),
     ("v3f-rx-reorder-ownership.patch", "4dc86d3695aaf3d42bad7521cd321b8abc6d8762ec7ae0da46123793606e10e4"),
     ("v3h-duplicate-interface-cleanup.patch", "78ca7d5a53ca02defa939fca189313b7dbd01d259de152e0c4b60423cf8ab637"),
+    ("v3i-bcdc-rx-admission.patch", "0629007ea319b61ccf00f684fb6f8f98ddcc3b906e360c8f8407ae976142e059"),
 ]
 TARGET = "6.18.67+rpt-rpi-v8"
 
@@ -81,7 +82,8 @@ def main():
             patch = ROOT / "patches" / name
             subprocess.run(["git", "apply", "--check", "--whitespace=error", str(patch)], cwd=work, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=work, check=True)
-        for test in ("test-rx-reorder-accounting.py", "test-rx-reorder-window.py"):
+        for test in ("test-rx-reorder-accounting.py", "test-rx-reorder-window.py",
+                     "test-bcdc-rx-admission.py"):
             subprocess.run([sys.executable, str(ROOT / "scripts" / test), str(tree)], check=True)
         print("STACK_VERIFY=PASS (text and host stub tests only)")
         if args.compile:
