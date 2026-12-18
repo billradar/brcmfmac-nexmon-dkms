@@ -3,8 +3,8 @@
 # Run only after explicit approval and with a physical recovery option.
 set -Eeuo pipefail
 
-if [[ $EUID != 0 || $# != 4 || $4 != --confirm-event-diagnostics || ( $3 != control && $3 != candidate ) ]]; then
-    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} --confirm-event-diagnostics" >&2
+if [[ $EUID != 0 || $# != 4 || ( $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
+    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics}" >&2
     exit 2
 fi
 user=${SUDO_USER:-}
@@ -12,6 +12,12 @@ user=${SUDO_USER:-}
 OUT=$(realpath -e "$1")
 BASE=$(realpath -e "$2")
 MODE=$3
+SCAN=0
+if [[ $4 == --confirm-scan-diagnostics ]]; then
+    SCAN=1
+    command -v iw >/dev/null
+    command -v timeout >/dev/null
+fi
 # INFO and EVENT bits; EVENT may produce payload dumps in the local kernel
 # journal. Only the filtered action/index/error lines are exported below.
 DEBUG_LEVEL=1028
@@ -62,6 +68,17 @@ observe() {
         python3 "$OBS" "$OUT" --baseline "$BASE" --phase "$1" >/dev/null
 }
 observe rollback
+require_disconnected() {
+    [[ $(iw dev wlan0 link) == "Not connected." ]] || {
+        echo "WIFI_SCAN=BLOCKED: wlan0 is not confirmed disconnected" >&2; return 2;
+    }
+}
+if ((SCAN)); then
+    require_disconnected
+    [[ $(sha256sum "$OUT/build-report.json" | cut -d' ' -f1) == "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf" ]] || {
+        echo "WIFI_SCAN=BLOCKED: requires reviewed full-stack evidence" >&2; exit 2;
+    }
+fi
 # Use a root-owned temporary copy; insmod reads verified bytes, not a mutable
 # candidate path in the user's home directory. No installed file is replaced.
 TMP=$(mktemp -d /run/brcmfmac-trial.XXXXXX)
@@ -210,6 +227,24 @@ wait_wifi
 observe "$phase"
 mark observation_start
 # Identical short, non-association observation for both variants.
+if ((SCAN)); then
+    require_disconnected
+    mark scan_start
+    # Ordinary managed-mode scan; do not export SSIDs, BSSIDs or frame data.
+    if ! count=$(timeout -k 5s 30s iw dev wlan0 scan | awk '/^BSS / {n++} END {print n+0}'); then
+        echo "WIFI_SCAN=BLOCKED: scan failed or timed out" >&2
+        exit 2
+    fi
+    mark scan_end
+    echo "WIFI_SCAN_BSS_COUNT=$count"
+    require_disconnected
+    observe "$phase"
+    if ((count == 0)); then
+        echo "WIFI_SCAN=INCONCLUSIVE: no BSS observed" >&2
+        exit 2
+    fi
+    echo "WIFI_SCAN=PASS ($MODE; ordinary scan returned BSS entries)"
+fi
 sleep 15
 observe "$phase"
 mark observation_end
