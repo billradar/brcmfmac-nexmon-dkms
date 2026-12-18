@@ -1,0 +1,20 @@
+diff -ruN stage19-22/after21/patches/driver/brcmfmac_6.18.y-nexmon/core.c stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:34:46.680757895 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:34:46.681544594 +0800
+@@ -203,6 +203,8 @@
+ 	struct brcmf_if *ifp;
+ 	s32 bsscfgidx;
+ 
++	RCU_LOCKDEP_WARN(!rcu_read_lock_held(),
++			 "BCDC RX lookup without RCU");
+ 	if (ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
+ 		return NULL;
+ 	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
+@@ -227,6 +229,7 @@
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 
++	might_sleep();
+ 	if (rcu_access_pointer(drvr->rx_iflist[ifp->bsscfgidx]) == ifp)
+ 		rcu_assign_pointer(drvr->rx_iflist[ifp->bsscfgidx], NULL);
+ 	synchronize_rcu();
