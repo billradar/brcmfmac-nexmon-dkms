@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# Exact BCM43455 stock vs candidate IF-event diagnostics, stock firmware only.
+# Run only after explicit approval and with a physical recovery option.
+set -Eeuo pipefail
+
+if [[ $EUID != 0 || $# != 4 || $4 != --confirm-event-diagnostics || ( $3 != control && $3 != candidate ) ]]; then
+    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} --confirm-event-diagnostics" >&2
+    exit 2
+fi
+user=${SUDO_USER:-}
+[[ "$user" == bill ]] || { echo "Run via sudo from bill" >&2; exit 2; }
+OUT=$(realpath -e "$1")
+BASE=$(realpath -e "$2")
+MODE=$3
+# INFO and EVENT bits; EVENT may produce payload dumps in the local kernel
+# journal. Only the filtered action/index/error lines are exported below.
+DEBUG_LEVEL=1028
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+OBS="$ROOT/scripts/verify-stock-runtime-trial.py"
+AUTO=/sys/bus/sdio/drivers_autoprobe
+DRIVER=/sys/bus/sdio/drivers/brcmfmac
+F1=mmc1:0001:1
+F2=mmc1:0001:2
+[[ $(uname -m) == aarch64 && $(uname -r) == 6.18.67+rpt-rpi-v8 ]]
+[[ $(cat "$AUTO") == 1 && $(cat /sys/class/net/end0/carrier) == 1 ]]
+# Restrict this script to observed SDIO functions and loaded module family.
+[[ -L "$DRIVER/$F1" && -L "$DRIVER/$F2" ]]
+shopt -s nullglob
+bindings=("$DRIVER"/mmc*:*)
+[[ ${#bindings[@]} == 2 ]]
+for bus in usb pci; do
+    for dev in /sys/bus/"$bus"/drivers/brcmfmac/*; do
+        if [[ -L "$dev" && $(basename "$dev") != module ]]; then
+            echo "Another brcmfmac bus binding present: $dev" >&2
+            exit 2
+        fi
+    done
+done
+for mod in brcmutil brcmfmac brcmfmac_cyw cfg80211; do
+    [[ -d /sys/module/$mod ]]
+done
+[[ ! -d /sys/module/brcmfmac_wcc && ! -d /sys/module/brcmfmac_bca ]]
+[[ $(cat /sys/module/brcmfmac/parameters/debug) == 0 ]]
+grep -qx "CONFIG_BRCMDBG=y" "/lib/modules/$(uname -r)/build/.config"
+# Recheck stock runtime evidence as the original user, including SSH tuple.
+observe() {
+    runuser -u "$user" -- env SSH_CONNECTION="${SSH_CONNECTION:-}" \
+        python3 "$OBS" "$OUT" --baseline "$BASE" --phase "$1" >/dev/null
+}
+observe rollback
+# Use a root-owned temporary copy; insmod reads verified bytes, not a mutable
+# candidate path in the user's home directory. No installed file is replaced.
+TMP=$(mktemp -d /run/brcmfmac-trial.XXXXXX)
+armed=0
+start=$(date '+%Y-%m-%d %H:%M:%S')
+mark() { printf 'PHASE=%s TIME=%s MODE=%s\n' "$1" "$(date --iso-8601=ns)" "$MODE"; }
+unbind_wifi() {
+    local f
+    for f in "$F2" "$F1"; do
+        if [[ -L "$DRIVER/$f" ]]; then
+            printf '%s\n' "$f" > "$DRIVER/unbind" || return 1
+        fi
+    done
+}
+remove_family() {
+    local m
+    for m in brcmfmac_cyw brcmfmac brcmutil; do
+        if [[ -d /sys/module/$m ]]; then
+            rmmod "$m" || return 1
+        fi
+    done
+}
+bind_wifi() {
+    local f
+    for f in "$F1" "$F2"; do
+        if [[ ! -L "$DRIVER/$f" ]]; then
+            printf '%s\n' "$f" > "$DRIVER/bind" || return 1
+        fi
+    done
+}
+wait_wifi() {
+    local i
+    for ((i=0; i<30; i++)); do
+        [[ -d /sys/class/net/wlan0 ]] && return 0
+        sleep 1
+    done
+    echo "wlan0 did not return within 30 seconds" >&2
+    return 1
+}
+restore() {
+    # Never force a module unload. On any failure restore the bus flag and
+    # request physical recovery rather than continuing with mixed modules.
+    printf '0\n' > "$AUTO" &&
+        unbind_wifi && remove_family &&
+        modprobe --ignore-install brcmutil &&
+        modprobe --ignore-install brcmfmac debug=0 &&
+        modprobe --ignore-install brcmfmac_cyw &&
+        bind_wifi && wait_wifi
+}
+cleanup() {
+    local status=$?
+    trap - EXIT HUP INT TERM
+    set +e
+    if ((armed)); then
+        mark rollback_start
+        echo "===== Restoring installed stock driver ====="
+        restore
+        local restore_rc=$?
+        printf '1\n' > "$AUTO"
+        local auto_rc=$?
+        if ((restore_rc || auto_rc)); then
+            echo "ROLLBACK=BLOCKED: do not force unload; use physical recovery/reboot" >&2
+            status=2
+        elif [[ $(cat /sys/module/brcmfmac/parameters/debug) == 0 ]] && observe rollback; then
+            echo "STOCK_ROLLBACK_OBSERVATION=PASS"
+        else
+            echo "ROLLBACK_OBSERVATION=BLOCKED; review device before continuing" >&2
+            status=2
+        fi
+        mark rollback_end
+        echo "===== Filtered IF event/control error evidence ====="
+        if ! journalctl -k --since "$start" --no-pager -o short-iso-precise |
+            awk '/brcmf_fweh_handle_if_event[ :]+action: [0-9]+ ifidx: [0-9]+ bsscfgidx: [0-9]+ flags: [0-9]+ role: [0-9]+/ { events++; print; next }
+                 /brcmf_add_if: duplicate primary\/non-netdev interface ignored/ ||
+                 /brcmf_add_if[ :]+netdev:.* ignore IF event/ ||
+                 /brcmf_sdio_bus_rxctl: resumed on timeout/ ||
+                 /brcmf_dump_obss: dump_obss error/ ||
+                 /brcmf_fil_cmd_data: bus is down/ ||
+                 /brcmf_cfg80211_get_tx_power: error/ ||
+                 /brcmf_set_mpc: fail to set mpc/ ||
+                 /brcmf_c_preinit_dcmds: Firmware:/ ||
+                 /Oops:|BUG:|WARNING:|Call trace:|RCU stall|hung task/ { print }
+                 END { printf "IF_EVENT_LINES_CAPTURED=%d (zero is inconclusive)\n", events }'; then
+            echo "EVENT_LOG_CAPTURE=BLOCKED" >&2
+            status=2
+        fi
+    fi
+    rm -f -- "$TMP/brcmutil.ko" "$TMP/brcmfmac.ko" "$TMP/brcmfmac-cyw.ko"
+    rmdir -- "$TMP" || true
+    echo "INSTALL_GATE=BLOCKED"
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
+for name in brcmutil.ko brcmfmac.ko brcmfmac-cyw.ko; do
+    install -m 0600 "$OUT/$name" "$TMP/$name"
+done
+(cd "$TMP" && sha256sum -c <<'SHA'
+0dd306150e34191bc2f29c8570251e2963bdd19d507cf8db5e931126597bbd04  brcmutil.ko
+34e21f728a08c1fbffaec27d7536f0e75717b0559db975fbb132f023014e8234  brcmfmac.ko
+291dd57bc703f631b2c4f66f07b2d8563ded24fdaee1a0336d28d9bdbdf4344c  brcmfmac-cyw.ko
+SHA
+)
+mark load_start
+echo "===== Transient $MODE event diagnostic load; keep stock firmware ====="
+armed=1
+printf '0\n' > "$AUTO"
+unbind_wifi
+remove_family
+if [[ "$MODE" == candidate ]]; then
+    insmod "$TMP/brcmutil.ko"
+    insmod "$TMP/brcmfmac.ko" "debug=$DEBUG_LEVEL"
+    insmod "$TMP/brcmfmac-cyw.ko"
+    phase=candidate
+else
+    modprobe --ignore-install brcmutil
+    modprobe --ignore-install brcmfmac "debug=$DEBUG_LEVEL"
+    modprobe --ignore-install brcmfmac_cyw
+    phase=rollback
+fi
+[[ $(cat /sys/module/brcmfmac/parameters/debug) == "$DEBUG_LEVEL" ]]
+bind_wifi
+printf '1\n' > "$AUTO"
+wait_wifi
+observe "$phase"
+mark observation_start
+# Identical short, non-association observation for both variants.
+sleep 15
+observe "$phase"
+mark observation_end
+echo "EVENT_DIAGNOSTIC_OBSERVATION=PASS ($MODE; review filtered log before accepting)"
+# EXIT trap always restores stock.
