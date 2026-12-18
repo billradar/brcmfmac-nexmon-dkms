@@ -1,0 +1,118 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c
+@@ -1676,6 +1676,33 @@
+ 	rfi->pktslots[idx] = pkt;
+ }
+ 
++static bool brcmf_rxreorder_indices_valid(u8 flags, u8 max_idx,
++					 u8 cur_idx, u8 exp_idx)
++{
++	if (exp_idx > max_idx)
++		return false;
++
++	if ((flags & (BRCMF_RXREORDER_NEW_HOLE |
++		      BRCMF_RXREORDER_CURIDX_VALID)) && cur_idx > max_idx)
++		return false;
++
++	return true;
++}
++
++static struct brcmf_ampdu_rx_reorder *brcmf_rxreorder_alloc(u8 max_idx)
++{
++	struct brcmf_ampdu_rx_reorder *rfi;
++
++	rfi = kzalloc(sizeof(*rfi) + (max_idx + 1) *
++		      sizeof(*rfi->pktslots), GFP_ATOMIC);
++	if (!rfi)
++		return NULL;
++
++	rfi->pktslots = (struct sk_buff **)(rfi + 1);
++	rfi->max_idx = max_idx;
++	return rfi;
++}
++
+ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -1685,7 +1712,6 @@
+ 	struct sk_buff_head reorder_list;
+ 	struct sk_buff *pnext;
+ 	u8 flags;
+-	u32 buf_size;
+ 
+ 	reorder_data = ((struct brcmf_skb_reorder_data *)pkt->cb)->reorder;
+ 	flow_id = reorder_data[BRCMF_RXREORDER_FLOWID_OFFSET];
+@@ -1718,39 +1744,45 @@
+ 		ifp->drvr->reorder_flows[flow_id] = NULL;
+ 		goto netif_rx;
+ 	}
+-	/* from here on we need a flow reorder instance */
+-	if (rfi == NULL) {
+-		buf_size = sizeof(*rfi);
+-		max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+-
+-		buf_size += (max_idx + 1) * sizeof(pkt);
+-
+-		/* allocate space for flow reorder info */
+-		brcmf_dbg(INFO, "flow-%d: start, maxidx %d\n",
+-			  flow_id, max_idx);
+-		rfi = kzalloc(buf_size, GFP_ATOMIC);
+-		if (rfi == NULL) {
+-			bphy_err(drvr, "failed to alloc buffer\n");
++	/* Validate indices against the window that will own this packet. */
++	max_idx = (!rfi || (flags & BRCMF_RXREORDER_NEW_HOLE)) ?
++		reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET] : rfi->max_idx;
++	cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
++	exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
++	if (!brcmf_rxreorder_indices_valid(flags, max_idx, cur_idx, exp_idx)) {
++		brcmu_pkt_buf_free_skb(pkt);
++		return;
++	}
++
++	if (!rfi) {
++		rfi = brcmf_rxreorder_alloc(max_idx);
++		if (!rfi) {
+ 			brcmf_netif_rx(ifp, pkt);
+ 			return;
+ 		}
+-
+-		ifp->drvr->reorder_flows[flow_id] = rfi;
+-		rfi->pktslots = (struct sk_buff **)(rfi + 1);
+-		rfi->max_idx = max_idx;
++		drvr->reorder_flows[flow_id] = rfi;
+ 	}
+-	if (flags & BRCMF_RXREORDER_NEW_HOLE)  {
+-		if (rfi->pend_pkts) {
+-			brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
+-						     rfi->exp_idx,
+-						     &reorder_list);
+-			WARN_ON(rfi->pend_pkts);
+-		} else {
+-			__skb_queue_head_init(&reorder_list);
++	if (flags & BRCMF_RXREORDER_NEW_HOLE) {
++		struct brcmf_ampdu_rx_reorder *new_rfi = NULL;
++
++		/* A window change needs storage sized for the new window. */
++		if (max_idx != rfi->max_idx) {
++			new_rfi = brcmf_rxreorder_alloc(max_idx);
++			if (!new_rfi) {
++				brcmf_netif_rx(ifp, pkt);
++				return;
++			}
++		}
++
++		brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
++					     rfi->exp_idx, &reorder_list);
++		if (new_rfi) {
++			kfree(rfi);
++			rfi = new_rfi;
++			drvr->reorder_flows[flow_id] = rfi;
+ 		}
+-		rfi->cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
+-		rfi->exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
+-		rfi->max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
++		rfi->cur_idx = cur_idx;
++		rfi->exp_idx = exp_idx;
+ 		brcmf_rxreorder_store(rfi, rfi->cur_idx, pkt);
+ 		brcmf_dbg(DATA, "flow-%d: new hole %d (%d), pending %d\n",
+ 			  flow_id, rfi->cur_idx, rfi->exp_idx, rfi->pend_pkts);

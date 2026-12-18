@@ -17,7 +17,9 @@ source = (args.source / "fwsignal.c").read_text()
 begin = header.index("struct brcmf_ampdu_rx_reorder {")
 struct = header[begin:header.index("};", begin) + 2]
 helpers = source[source.index("static void brcmf_rxreorder_get_skb_list("):
-                 source.index("void brcmf_fws_rxreorder(")]
+                 source.index("static bool brcmf_rxreorder_indices_valid(")
+                 if "static bool brcmf_rxreorder_indices_valid(" in source
+                 else source.index("void brcmf_fws_rxreorder(")]
 PREAMBLE = r"""
 #include <stdint.h>
 #include <assert.h>
