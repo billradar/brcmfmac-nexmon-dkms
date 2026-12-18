@@ -33,10 +33,10 @@ run() {
     run test -e "/lib/modules/$(uname -r)/build/Module.symvers"
     if [ -r /proc/config.gz ]; then
         printf '\n--- kernel config (/proc/config.gz) ---\n'
-        zcat /proc/config.gz | grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' || true
+        zcat /proc/config.gz | grep -E '^(CONFIG_(BRCMFMAC|BRCMFMAC_SDIO|BRCMFMAC_PROTO_BCDC|BRCMFMAC_PROTO_MSGBUF|BRCMDBG|DEBUG_FS|CFG80211)=|# CONFIG_(BRCMDBG|DEBUG_FS) is not set)' || true
     elif [ -r "/boot/config-$(uname -r)" ]; then
         printf '\n--- kernel config (/boot/config-$(uname -r)) ---\n'
-        grep -E '^(CONFIG_BRCMFMAC|CONFIG_BRCMFMAC_SDIO|CONFIG_BRCMFMAC_PROTO_BCDC|CONFIG_BRCMFMAC_PROTO_MSGBUF|CONFIG_CFG80211)=' "/boot/config-$(uname -r)" || true
+        grep -E '^(CONFIG_(BRCMFMAC|BRCMFMAC_SDIO|BRCMFMAC_PROTO_BCDC|BRCMFMAC_PROTO_MSGBUF|BRCMDBG|DEBUG_FS|CFG80211)=|# CONFIG_(BRCMDBG|DEBUG_FS) is not set)' "/boot/config-$(uname -r)" || true
     fi
 
     section "WIRELESS INTERFACES"
@@ -67,21 +67,42 @@ run() {
     run modinfo brcmutil
 
     section "FIRMWARE FILES"
-    find /usr/lib/firmware /lib/firmware -type f \
-        \( -iname '*43455*' -o -iname '*43456*' \) -print 2>/dev/null |
-    while IFS= read -r file; do
-        ls -l "$file"
-        sha256sum "$file"
-        case "$file" in
-            *.bin)
-                if command -v strings >/dev/null 2>&1; then
-                    strings "$file" | grep -iE '(^|[^[:alnum:]_])(monitor|wlc_monitor_attach|radiotap)([^[:alnum:]_]|$)|FWID|Version:' | head -80 || true
-                fi
-                ;;
-        esac
+    for root in /lib/firmware /usr/lib/firmware; do
+        resolved_root=$(readlink -f "$root" 2>/dev/null || true)
+        [ -d "$resolved_root" ] || continue
+        find "$resolved_root" -maxdepth 4 \( -type f -o -type l \) \
+            \( -iname '*43455*' -o -iname '*43456*' \) -print0 2>/dev/null
+    done | sort -zu |
+    while IFS= read -r -d '' file; do
+        printf '\n--- %s ---\n' "$file"
+        ls -ld "$file" 2>/dev/null || true
+        if [ -L "$file" ]; then
+            printf 'symlink_target='
+            readlink "$file" || true
+        fi
+        resolved=$(readlink -f "$file" 2>/dev/null || true)
+        if [ -n "$resolved" ] && [ -f "$resolved" ]; then
+            printf 'resolved_path=%s\n' "$resolved"
+            stat -Lc 'size=%s bytes mtime=%y' "$resolved" 2>/dev/null || true
+            sha256sum "$resolved" 2>/dev/null || true
+            dpkg-query -S "$file" "$resolved" 2>/dev/null || true
+            case "$resolved" in
+                *.bin)
+                    if command -v strings >/dev/null 2>&1; then
+                        strings "$resolved" | grep -iE '(^|[^[:alnum:]_])(monitor|wlc_monitor_attach|radiotap)([^[:alnum:]_]|$)|FWID|Version:' | head -80 || true
+                    fi
+                    ;;
+            esac
+        else
+            printf '[target missing or unresolved]\n'
+        fi
     done
+    printf '\n--- firmware_class.path ---\n'
+    run cat /sys/module/firmware_class/parameters/path
 
     section "BRCMFMAC DEBUGFS"
+    run grep -w debugfs /proc/mounts
+    run findmnt -T /sys/kernel/debug
     if [ -d /sys/kernel/debug/brcmfmac ]; then
         find /sys/kernel/debug/brcmfmac -maxdepth 3 -type f \
             \( -name features -o -name fwcap -o -name console \
