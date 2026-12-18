@@ -3,8 +3,8 @@
 # Run only after explicit approval and with a physical recovery option.
 set -Eeuo pipefail
 
-if [[ $EUID != 0 || $# != 4 || ( $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
-    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics}" >&2
+if [[ $EUID != 0 || $# != 4 || (  $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics && $4 != --confirm-association-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
+    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics|--confirm-association-diagnostics}" >&2
     exit 2
 fi
 user=${SUDO_USER:-}
@@ -13,6 +13,15 @@ OUT=$(realpath -e "$1")
 BASE=$(realpath -e "$2")
 MODE=$3
 SCAN=0
+ASSOC=0
+if [[ $4 == --confirm-association-diagnostics ]]; then
+    ASSOC=1
+    [[ "$MODE" == candidate && -t 0 && -t 1 ]] || { echo "ASSOCIATION=BLOCKED: candidate and interactive terminal required" >&2; exit 2; }
+    command -v nmcli >/dev/null
+    command -v iw >/dev/null
+    command -v timeout >/dev/null
+    command -v ping >/dev/null
+fi
 if [[ $4 == --confirm-scan-diagnostics ]]; then
     SCAN=1
     command -v iw >/dev/null
@@ -21,6 +30,8 @@ fi
 # INFO and EVENT bits; EVENT may produce payload dumps in the local kernel
 # journal. Only the filtered action/index/error lines are exported below.
 DEBUG_LEVEL=1028
+# Do not enable event payload dumps while authenticating to a private AP.
+if ((ASSOC)); then DEBUG_LEVEL=0; fi
 # Exact named modprobe options observed on this target in #46. No eval or
 # generic option forwarding; fail closed if configuration differs.
 MATCHED_OPTIONS=(roamoff=1 feature_disable=0x282000)
@@ -73,16 +84,41 @@ require_disconnected() {
         echo "WIFI_SCAN=BLOCKED: wlan0 is not confirmed disconnected" >&2; return 2;
     }
 }
-if ((SCAN)); then
+if ((SCAN || ASSOC)); then
     require_disconnected
     [[ $(sha256sum "$OUT/build-report.json" | cut -d' ' -f1) == "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf" ]] || {
         echo "WIFI_SCAN=BLOCKED: requires reviewed full-stack evidence" >&2; exit 2;
     }
 fi
+CON_UUID=""
+if ((ASSOC)); then
+    export LC_ALL=C
+    # Narrow to the tested IPv4 LAN, and reject overlap with other interfaces.
+    python3 - <<'PYIP'
+import ipaddress, json, subprocess
+net = ipaddress.ip_network("192.168.2.0/24")
+for dev in json.loads(subprocess.check_output(["ip", "-4", "-j", "addr", "show"])):
+    if dev["ifname"] == "wlan0":
+        continue
+    for a in dev.get("addr_info", []):
+        if ipaddress.ip_interface(f'{a["local"]}/{a["prefixlen"]}').network.overlaps(net):
+            raise SystemExit("ASSOCIATION=BLOCKED: test subnet overlaps existing interface; use separate LAN")
+PYIP
+    profile_types=$(nmcli -t -f TYPE connection show)
+    if grep -Exq 'wifi|802-11-wireless' <<< "$profile_types"; then
+        echo "ASSOCIATION=BLOCKED: existing Wi-Fi profile; review before testing" >&2
+        exit 2
+    fi
+    printf 'Enter your authorized test Wi-Fi SSID: '
+    IFS= read -r SSID
+    [[ -n "$SSID" ]] || exit 2
+    CON_UUID=$(cat /proc/sys/kernel/random/uuid)
+fi
 # Use a root-owned temporary copy; insmod reads verified bytes, not a mutable
 # candidate path in the user's home directory. No installed file is replaced.
 TMP=$(mktemp -d /run/brcmfmac-trial.XXXXXX)
 armed=0
+profile_attempted=0
 start=$(date '+%Y-%m-%d %H:%M:%S')
 mark() { printf 'PHASE=%s TIME=%s MODE=%s\n' "$1" "$(date --iso-8601=ns)" "$MODE"; }
 unbind_wifi() {
@@ -134,6 +170,14 @@ cleanup() {
     set +e
     if ((armed)); then
         mark rollback_start
+        if ((profile_attempted)); then
+            if timeout -k 5s 20s nmcli --wait 15 connection delete uuid "$CON_UUID" >/dev/null 2>&1; then
+                echo "TEMP_WIFI_PROFILE_CLEANUP=PASS"
+            else
+                echo "TEMP_WIFI_PROFILE_CLEANUP=BLOCKED: check temporary profile" >&2
+                status=2
+            fi
+        fi
         echo "===== Restoring installed stock driver ====="
         restore
         local restore_rc=$?
@@ -226,6 +270,46 @@ printf '1\n' > "$AUTO"
 wait_wifi
 observe "$phase"
 mark observation_start
+if ((ASSOC)); then
+    require_disconnected
+    profile_attempted=1
+    mark association_start
+    nmcli connection add save no type wifi ifname wlan0 \
+        con-name "brcmfmac-test-$CON_UUID" connection.uuid "$CON_UUID" \
+        ssid "$SSID" connection.autoconnect no wifi-sec.key-mgmt wpa-psk \
+        wifi-sec.psk-flags 2 ipv4.method auto ipv4.never-default yes \
+        ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes \
+        ipv4.route-metric 60000 ipv6.method disabled >/dev/null
+    timeout --foreground -k 5s 65s nmcli --ask --wait 45 connection up uuid "$CON_UUID"
+    nmcli -t -f UUID,DEVICE connection show --active | grep -Fxq "$CON_UUID:wlan0"
+    iw dev wlan0 link | grep -q '^Connected to '
+    python3 - <<'PYROUTE'
+import ipaddress, json, subprocess
+net = ipaddress.ip_network("192.168.2.0/24")
+def ip(*args):
+    return json.loads(subprocess.check_output(["ip", *args]))
+a = ip("-4", "-j", "addr", "show", "dev", "wlan0")[0]["addr_info"]
+if len(a) != 1 or ipaddress.ip_interface(f'{a[0]["local"]}/{a[0]["prefixlen"]}').network != net:
+    raise SystemExit('WIFI_ROUTE_ISOLATION=BLOCKED: unexpected Wi-Fi address')
+for family in ("-4", "-6"):
+    if any(r.get("dst") == "default" for r in ip(family, "-j", "route", "show", "table", "all", "dev", "wlan0")):
+        raise SystemExit("WIFI_ROUTE_ISOLATION=BLOCKED: Wi-Fi default route present")
+r = ip("-4", "-j", "route", "get", "192.168.2.1", "oif", "wlan0")
+if len(r) != 1 or r[0].get("dev") != "wlan0":
+    raise SystemExit("WIFI_ROUTE_ISOLATION=BLOCKED: gateway path not Wi-Fi")
+print("WIFI_ROUTE_ISOLATION=PASS")
+PYROUTE
+    observe "$phase"
+    echo "WIFI_ASSOCIATION=PASS"
+    mark ping_start
+    ping -I wlan0 -c 5 -W 2 -w 20 192.168.2.1
+    mark ping_end
+    echo "WIFI_PING=PASS (at least one response; review loss statistics)"
+    sleep 15
+    iw dev wlan0 link | grep -q '^Connected to '
+    observe "$phase"
+    echo "WIFI_ASSOCIATION_OBSERVATION=PASS"
+fi
 # Identical short, non-association observation for both variants.
 if ((SCAN)); then
     require_disconnected
@@ -245,7 +329,7 @@ if ((SCAN)); then
     fi
     echo "WIFI_SCAN=PASS ($MODE; ordinary scan returned BSS entries)"
 fi
-sleep 15
+if ((!ASSOC)); then sleep 15; fi
 observe "$phase"
 mark observation_end
 echo "EVENT_DIAGNOSTIC_OBSERVATION=PASS ($MODE; review filtered log before accepting)"
