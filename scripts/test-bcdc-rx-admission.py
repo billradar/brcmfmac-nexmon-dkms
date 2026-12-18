@@ -28,6 +28,8 @@ struct brcmf_if {
 static int steps;
 static struct brcmf_if *closing;
 #define READ_ONCE(x) (x)
+#define RCU_LOCKDEP_WARN(cond, msg) do { (void)(msg); } while (0)
+#define might_sleep() do {} while (0)
 #define rcu_dereference(x) (x)
 #define rcu_access_pointer(x) (x)
 #define rcu_assign_pointer(x, v) ((x) = (v))
