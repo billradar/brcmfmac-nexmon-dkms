@@ -135,7 +135,7 @@ cleanup() {
             status=2
         fi
     fi
-    rm -f -- "$TMP/brcmutil.ko" "$TMP/brcmfmac.ko" "$TMP/brcmfmac-cyw.ko"
+    rm -f -- "$TMP/brcmutil.ko" "$TMP/brcmfmac.ko" "$TMP/brcmfmac-cyw.ko" "$TMP/SHA256SUMS"
     rmdir -- "$TMP" || true
     echo "INSTALL_GATE=BLOCKED"
     exit "$status"
@@ -146,12 +146,25 @@ trap 'exit 143' TERM HUP
 for name in brcmutil.ko brcmfmac.ko brcmfmac-cyw.ko; do
     install -m 0600 "$OUT/$name" "$TMP/$name"
 done
-(cd "$TMP" && sha256sum -c <<'SHA'
-0dd306150e34191bc2f29c8570251e2963bdd19d507cf8db5e931126597bbd04  brcmutil.ko
-34e21f728a08c1fbffaec27d7536f0e75717b0559db975fbb132f023014e8234  brcmfmac.ko
-291dd57bc703f631b2c4f66f07b2d8563ded24fdaee1a0336d28d9bdbdf4344c  brcmfmac-cyw.ko
-SHA
-)
+python3 - "$OUT/build-report.json" > "$TMP/SHA256SUMS" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+data = Path(sys.argv[1]).read_bytes()
+digest = hashlib.sha256(data).hexdigest()
+if digest not in {
+    "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf",
+    "c869fae08ec45cbb07f22b2194fff52ff4b319d51edf9582666a37d337768156"
+}:
+    raise SystemExit("unreviewed build report")
+report = json.loads(data)
+for name, filename in (("brcmutil", "brcmutil.ko"), ("brcmfmac", "brcmfmac.ko"),
+                       ("brcmfmac_cyw", "brcmfmac-cyw.ko")):
+    sha = report["modules"][name]["sha256"]
+    if not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise SystemExit("invalid module digest")
+    print(sha + "  " + filename)
+PY
+(cd "$TMP" && sha256sum -c SHA256SUMS)
 mark load_start
 echo "===== Transient $MODE event diagnostic load; keep stock firmware ====="
 armed=1
