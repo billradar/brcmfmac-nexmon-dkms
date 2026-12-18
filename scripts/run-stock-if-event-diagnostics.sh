@@ -153,7 +153,8 @@ data = Path(sys.argv[1]).read_bytes()
 digest = hashlib.sha256(data).hexdigest()
 if digest not in {
     "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf",
-    "c869fae08ec45cbb07f22b2194fff52ff4b319d51edf9582666a37d337768156"
+    "c869fae08ec45cbb07f22b2194fff52ff4b319d51edf9582666a37d337768156",
+    "968405a19278f8b00afef23074908e51b1ef14846833530874dc0028cdfff6ab"
 }:
     raise SystemExit("unreviewed build report")
 report = json.loads(data)
@@ -165,6 +166,9 @@ for name, filename in (("brcmutil", "brcmutil.ko"), ("brcmfmac", "brcmfmac.ko"),
     print(sha + "  " + filename)
 PY
 (cd "$TMP" && sha256sum -c SHA256SUMS)
+if [[ $(sha256sum "$OUT/build-report.json" | cut -d' ' -f1) == "968405a19278f8b00afef23074908e51b1ef14846833530874dc0028cdfff6ab" ]]; then
+    echo "REBUILT_STOCK_CONTROL=YES (srcversion may equal installed stock; explicit pinned insmod only)"
+fi
 mark load_start
 echo "===== Transient $MODE event diagnostic load; keep stock firmware ====="
 armed=1
