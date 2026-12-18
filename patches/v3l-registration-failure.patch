@@ -1,0 +1,106 @@
+diff -ruN stage19-22/after20/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c stage19-22/after21/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c	2026-12-18 17:34:07.509030908 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c	2026-12-18 17:34:07.633611307 +0800
+@@ -619,8 +619,9 @@
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		free_netdev(ifp->ndev);
+-		goto fail;
++		/* The canonical interface owns vif after IF_ADD. */
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
+ 	}
+ 
+ 	return &ifp->vif->wdev;
+diff -ruN stage19-22/after20/patches/driver/brcmfmac_6.18.y-nexmon/core.c stage19-22/after21/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:34:07.564932767 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:34:46.680757895 +0800
+@@ -830,9 +830,6 @@
+ 		  ifp->mac_addr);
+ 	ndev = ifp->ndev;
+ 
+-	/* NEXMON */
+-    ndev_global = ndev;
+-
+ 	/* set appropriate operations */
+ 	ndev->netdev_ops = &brcmf_netdev_ops_pri;
+ 
+@@ -858,13 +855,15 @@
+ 	netif_carrier_off(ndev);
+ 
+ 	ndev->priv_destructor = brcmf_cfg80211_free_netdev;
++	/* Do not publish a netdev whose registration failed. */
++	ndev_global = ndev;
+ 	brcmf_dbg(INFO, "%s: Broadcom Dongle Host Driver\n", ndev->name);
+ 	return 0;
+ 
+ fail:
+ 	brcmf_rx_quiesce(ifp);
+ 	brcmf_rxreorder_stop_if(ifp);
+-	drvr->iflist[ifp->bsscfgidx] = NULL;
++	/* Keep canonical ownership until the caller performs teardown. */
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+ }
+@@ -924,6 +923,8 @@
+ 
+ 	brcmf_rx_quiesce(ifp);
+ 	brcmf_rxreorder_stop_if(ifp);
++	if (ndev_global == ndev)
++		ndev_global = NULL;
+ 
+ 	/*
+ 	 * Monitor RX can resolve this interface through the BCDC ifidx tables
+@@ -1148,7 +1149,7 @@
+ fail:
+ 	brcmf_rx_quiesce(ifp);
+ 	brcmf_rxreorder_stop_if(ifp);
+-	ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
++	/* Keep canonical ownership until startup cleanup. */
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+ }
+@@ -1273,7 +1274,8 @@
+ 		 * serious troublesome side effects. The p2p module will clean
+ 		 * up the ifp if needed.
+ 		 */
+-		brcmf_p2p_ifp_removed(ifp, locked);
++		if (ifp->vif)
++			brcmf_p2p_ifp_removed(ifp, locked);
+ 		kfree(ifp);
+ 	}
+ 
+diff -ruN stage19-22/after20/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c stage19-22/after21/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c	2026-12-18 17:34:07.500704948 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c	2026-12-18 17:34:07.635060303 +0800
+@@ -177,9 +177,12 @@
+ 			return;
+ 		if (!is_p2pdev)
+ 			brcmf_proto_add_if(drvr, ifp);
+-		if (!READ_ONCE(drvr->fweh.evt_handler[BRCMF_E_IF]))
+-			if (brcmf_net_attach(ifp, false) < 0)
++		if (!READ_ONCE(drvr->fweh.evt_handler[BRCMF_E_IF])) {
++			if (!ifp->ndev || brcmf_net_attach(ifp, false) < 0) {
++				brcmf_remove_interface(ifp, false);
+ 				return;
++			}
++		}
+ 	}
+ 
+ 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
+diff -ruN stage19-22/after20/patches/driver/brcmfmac_6.18.y-nexmon/p2p.c stage19-22/after21/patches/driver/brcmfmac_6.18.y-nexmon/p2p.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/p2p.c	2026-12-17 12:22:30.000000000 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/p2p.c	2026-12-18 17:34:07.634490983 +0800
+@@ -2339,8 +2339,9 @@
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		free_netdev(ifp->ndev);
+-		goto fail;
++		/* The canonical interface owns vif after IF_ADD. */
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
+ 	}
+ 
+ 	cfg->p2p.bss_idx[connidx].vif = vif;
