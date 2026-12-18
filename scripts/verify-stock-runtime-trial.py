@@ -17,9 +17,15 @@ ROOT = Path(__file__).resolve().parent.parent
 pre = runpy.run_path(str(ROOT / "scripts/verify-stock-runtime-preflight.py"))
 require, snapshot, check_stock = (pre[k] for k in ("require", "snapshot", "check_stock"))
 REQUIRED = pre["REQUIRED"]
+management_ready = pre["management_ready"]
 
 
 def compare(before, after, phase):
+    require(before.get("trial_baseline_eligible") is True and management_ready(before),
+            "baseline not eligible; inventory-only snapshots cannot authorize a trial")
+    require(management_ready(after), "current management route unresolved")
+    require(before["management_path"]["status"] == after["management_path"]["status"],
+            "management session type changed")
     for key in ("target", "management_iface", "wifi_iface", "report_sha256",
                 "firmware_files", "live_firmware"):
         # The firmware and driver identification strings must stay unchanged
@@ -55,7 +61,8 @@ def self_test():
                for n in pre["MODULES"]}
     before = dict(target="target", management_iface="eth", wifi_iface="wlan",
                   report_sha256="report", firmware_files={}, live_firmware={},
-                  ssh_route_iface="eth", boot_id="boot", modules=modules)
+                  ssh_route_iface="eth", boot_id="boot", modules=modules,
+                  management_path={"status": "DIRECT_WIRED"}, trial_baseline_eligible=True)
     candidate = copy.deepcopy(before)
     for name in REQUIRED:
         candidate["modules"][name]["loaded_srcversion"] = "C"
@@ -77,6 +84,13 @@ def self_test():
         pass
     else:
         raise ValueError("stock driver accepted as candidate")
+    for bad in (dict(before, trial_baseline_eligible=False),
+                dict(before, management_path={"status": "UNRESOLVED"})):
+        try:
+            compare(bad, candidate, "candidate")
+        except ValueError:
+            continue
+        raise ValueError("ineligible inventory baseline accepted")
     print("PASS: candidate and rollback comparison; changed firmware, boot, route and identity rejected")
 
 
