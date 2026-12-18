@@ -1,0 +1,110 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -7050,7 +7050,6 @@
+ 		  ifevent->bsscfgidx);
+ 
+ 	spin_lock(&event->vif_event_lock);
+-	event->action = ifevent->action;
+ 	vif = event->vif;
+ 
+ 	switch (ifevent->action) {
+@@ -7061,6 +7060,7 @@
+ 			return -EBADF;
+ 		}
+ 
++		event->action = ifevent->action;
+ 		ifp->vif = vif;
+ 		vif->ifp = ifp;
+ 		if (ifp->ndev) {
+@@ -7073,13 +7073,20 @@
+ 		return 0;
+ 
+ 	case BRCMF_E_IF_DEL:
+-		spin_unlock(&event->vif_event_lock);
+-		/* event may not be upon user request */
+-		if (brcmf_cfg80211_vif_event_armed(cfg))
++		/* Capture matching ownership before waking the waiter. An
++		 * unrelated armed vif must not consume this delete.
++		 */
++		if (vif && vif == ifp->vif) {
++			event->action = ifevent->action;
++			spin_unlock(&event->vif_event_lock);
+ 			wake_up(&event->vif_wq);
++			return BRCMF_FWEH_IF_DEL_HANDOFF;
++		}
++		spin_unlock(&event->vif_event_lock);
+ 		return 0;
+ 
+ 	case BRCMF_E_IF_CHANGE:
++		event->action = ifevent->action;
+ 		spin_unlock(&event->vif_event_lock);
+ 		wake_up(&event->vif_wq);
+ 		return 0;
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -135,6 +135,7 @@
+ 	struct brcmf_if_event *ifevent = data;
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
++	int result;
+ 
+ 	if (emsg->datalen < sizeof(*ifevent))
+ 		return;
+@@ -188,16 +189,15 @@
+ 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
+ 		brcmf_proto_reset_if(drvr, ifp);
+ 
+-	brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code, emsg,
+-				      data);
++	result = brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code,
++					      emsg, data);
+ 
+-	if (ifp && ifevent->action == BRCMF_E_IF_DEL) {
+-		bool armed = brcmf_cfg80211_vif_event_armed(drvr->config);
+-
+-		/* Default handling in case no-one waits for this event */
+-		if (!armed)
+-			brcmf_remove_interface(ifp, false);
+-	}
++	/* A signalled waiter may already have removed ifp. Do not
++	 * re-read the armed state or dereference ifp after handoff.
++	 */
++	if (ifevent->action == BRCMF_E_IF_DEL &&
++	    result != BRCMF_FWEH_IF_DEL_HANDOFF && ifp)
++		brcmf_remove_interface(ifp, false);
+ }
+ 
+ static void brcmf_fweh_map_event_code(struct brcmf_fweh_info *fweh,
+@@ -383,6 +383,7 @@
+ void brcmf_fweh_detach(struct brcmf_pub *drvr)
+ {
+ 	struct brcmf_fweh_info *fweh = drvr->fweh;
++	struct brcmf_fweh_queue_item *event;
+ 
+ 	if (!fweh)
+ 		return;
+@@ -390,7 +391,11 @@
+ 	/* cancel the worker if initialized */
+ 	if (fweh->event_work.func) {
+ 		cancel_work_sync(&fweh->event_work);
+-		WARN_ON(!list_empty(&fweh->event_q));
++		/* Bus producers must already have stopped. A cancelled
++		 * pending worker may leave queued allocations behind.
++		 */
++		while ((event = brcmf_fweh_dequeue_event(fweh)))
++			kfree(event);
+ 	}
+ 	drvr->fweh = NULL;
+ 	kfree(fweh->event_mask);
+--- a/brcmfmac/fweh.h
++++ b/brcmfmac/fweh.h
+@@ -375,6 +375,9 @@
+ 	brcmf_fweh_handler_t evt_handler[] __counted_by(num_event_codes);
+ };
+ 
++/* Positive callback result: IF_DEL belongs to the matching waiter. */
++#define BRCMF_FWEH_IF_DEL_HANDOFF 1
++
+ const char *brcmf_fweh_event_name(enum brcmf_fweh_event_code code);
+ 
+ int brcmf_fweh_attach(struct brcmf_pub *drvr);
