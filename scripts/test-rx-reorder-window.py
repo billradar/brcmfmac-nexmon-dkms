@@ -15,6 +15,8 @@ args = parser.parse_args()
 src = (args.source / "fwsignal.c").read_text()
 hdr = (args.source / "core.h").read_text()
 proto = (args.source / "proto.h").read_text()
+core = (args.source / "core.c").read_text()
+purge = core[core.index("static void brcmf_rxreorder_purge("):core.index("void brcmf_net_detach(")]
 def struct(text, name):
     begin = text.index("struct " + name + " {")
     return text[begin:text.index("};", begin) + 2]
@@ -36,6 +38,9 @@ struct sk_buff_head { unsigned len; struct sk_buff *items[257]; };
 #define brcmf_dbg(...) ((void)0)
 #define bphy_err(...) ((void)0)
 #define GFP_ATOMIC 0
+#define ARRAY_SIZE(a) (sizeof(a)/sizeof((a)[0]))
+#define spin_lock_irqsave(lock, flags) do { assert(!*(lock)); *(lock)=1; (flags)=0; } while (0)
+#define spin_unlock_irqrestore(lock, flags) do { (void)(flags); assert(*(lock)); *(lock)=0; } while (0)
 static bool fail_alloc;
 static unsigned allocations;
 static void *kzalloc(size_t size, int flags) {
@@ -58,8 +63,8 @@ static unsigned skb_queue_len(struct sk_buff_head *h) { return h->len; }
 #define skb_queue_walk_safe(h,p,n) for ((p)=(h)->len?(h)->items[0]:NULL,(n)=NULL; (p) && ((void)(n),1); (p)=(h)->len?(h)->items[0]:NULL)
 """
 mid = r"""
-struct brcmf_pub { struct brcmf_ampdu_rx_reorder *reorder_flows[256]; };
-struct brcmf_if { struct brcmf_pub *drvr; };
+struct brcmf_pub { struct brcmf_ampdu_rx_reorder *reorder_flows[256]; int reorder_lock; bool reorder_closed; };
+struct brcmf_if { struct brcmf_pub *drvr; bool reorder_stopped; };
 static void brcmf_netif_rx(struct brcmf_if *ifp, struct sk_buff *s) {
     (void)ifp; assert(!s->freed && !s->delivered); s->delivered++;
 }
@@ -99,6 +104,25 @@ int main(void) {
     input(&ifp,&p[7],BRCMF_RXREORDER_NEW_HOLE,1,2,0);
     assert(p[7].freed==1 && !d.reorder_flows[0] && !allocations);
     puts("PASS: invalid initial window does not allocate");
+    struct brcmf_if peer={.drvr=&d};
+    struct sk_buff q[5]={0};
+    input(&ifp,&q[0],BRCMF_RXREORDER_NEW_HOLE,3,1,0);
+    input(&peer,&q[1],BRCMF_RXREORDER_DEL_FLOW,0,0,0);
+    assert(q[1].freed==1 && d.reorder_flows[0]->owner==&ifp && !q[0].freed);
+    puts("PASS: a flow owned by another interface is not delivered or removed");
+    brcmf_rxreorder_stop_if(&ifp);
+    assert(q[0].freed==1 && !allocations && !d.reorder_flows[0]);
+    input(&ifp,&q[2],BRCMF_RXREORDER_NEW_HOLE,3,1,0);
+    assert(q[2].freed==1 && !allocations);
+    input(&peer,&q[3],BRCMF_RXREORDER_NEW_HOLE,3,1,0);
+    assert(d.reorder_flows[0]->owner==&peer && allocations==1);
+    brcmf_rxreorder_stop_all(&d);
+    assert(q[3].freed==1 && !allocations);
+    input(&peer,&q[4],BRCMF_RXREORDER_NEW_HOLE,3,1,0);
+    assert(q[4].freed==1 && !allocations);
+    brcmf_rxreorder_stop_if(&ifp);
+    brcmf_rxreorder_stop_all(&d);
+    puts("PASS: interface stop, flow reuse, full stop and repeated stop");
     return 0;
 }
 """
@@ -106,7 +130,7 @@ with tempfile.TemporaryDirectory(prefix="brcmf-reorder-window-") as tmp:
     c = Path(tmp) / "test.c"
     b = Path(tmp) / "test"
     c.write_text("\n".join([pre, defs, struct(hdr, "brcmf_ampdu_rx_reorder"),
-                            struct(proto, "brcmf_skb_reorder_data"), mid, funcs, main]))
+                            struct(proto, "brcmf_skb_reorder_data"), mid, funcs, purge, main]))
     cmd = [args.cc, "-std=c11", "-Wall", "-Wextra", "-Werror"]
     if args.sanitize:
         cmd += ["-fsanitize=address,undefined", "-g"]
