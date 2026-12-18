@@ -1,0 +1,54 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
+@@ -130,6 +130,9 @@
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
+ 
++	if (emsg->datalen < sizeof(*ifevent))
++		return;
++
+ 	brcmf_dbg(EVENT, "action: %u ifidx: %u bsscfgidx: %u flags: %u role: %u\n",
+ 		  ifevent->action, ifevent->ifidx, ifevent->bsscfgidx,
+ 		  ifevent->flags, ifevent->role);
+@@ -152,6 +155,11 @@
+ 		return;
+ 	}
+ 
++	if (ifevent->bsscfgidx >= BRCMF_MAX_IFS) {
++		bphy_err(drvr, "invalid BSS index: %u\n", ifevent->bsscfgidx);
++		return;
++	}
++
+ 	ifp = drvr->iflist[ifevent->bsscfgidx];
+ 
+ 	if (ifevent->action == BRCMF_E_IF_ADD) {
+@@ -240,6 +248,7 @@
+ 		emsg.datalen = be32_to_cpu(emsg_be->datalen);
+ 		memcpy(emsg.addr, emsg_be->addr, ETH_ALEN);
+ 		memcpy(emsg.ifname, emsg_be->ifname, sizeof(emsg.ifname));
++		emsg.ifname[sizeof(emsg.ifname) - 1] = '\0';
+ 		emsg.ifidx = emsg_be->ifidx;
+ 		emsg.bsscfgidx = emsg_be->bsscfgidx;
+ 
+@@ -257,8 +266,10 @@
+ 
+ 		if (event->code == BRCMF_E_TDLS_PEER_EVENT)
+ 			ifp = drvr->iflist[0];
+-		else
++		else if (emsg.bsscfgidx < BRCMF_MAX_IFS)
+ 			ifp = drvr->iflist[emsg.bsscfgidx];
++		else
++			goto event_free;
+ 		err = brcmf_fweh_call_event_handler(drvr, ifp, event->code,
+ 						    &emsg, event->data);
+ 		if (err) {
+@@ -399,6 +410,9 @@
+ 	void *data;
+ 	u32 datalen;
+ 
++	if (packet_len < sizeof(*event_packet))
++		return;
++
+ 	/* get event info */
+ 	code = get_unaligned_be32(&event_packet->msg.event_type);
+ 	datalen = get_unaligned_be32(&event_packet->msg.datalen);
