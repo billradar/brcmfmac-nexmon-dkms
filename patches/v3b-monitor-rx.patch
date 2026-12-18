@@ -1,0 +1,56 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -538,6 +538,9 @@
+ 		unsigned int offset;
+ 		u16 RxStatus1;
+ 
++		if (!pskb_may_pull(skb, sizeof(*wlc_rxhdr)))
++			goto drop;
++		wlc_rxhdr = (struct wlc_d11rxhdr *)skb->data;
+ 		RxStatus1 = le16_to_cpu(wlc_rxhdr->rxhdr.RxStatus1);
+ 
+ 		offset = sizeof(struct wlc_d11rxhdr);
+@@ -548,25 +551,29 @@
+ 			offset += 2;
+ 		offset += D11_PHY_HDR_LEN;
+ 
++		if (skb->len < offset + 4 || !pskb_may_pull(skb, offset))
++			goto drop;
+ 		skb_pull(skb, offset);
+ 
+ 		/* TODO: use RX header to fill some radiotap data */
++		if (skb->len < 4 || pskb_trim(skb, skb->len - 4) ||
++		    skb_cow_head(skb, sizeof(*radiotap)))
++			goto drop;
+ 		radiotap = skb_push(skb, sizeof(*radiotap));
+ 		memset(radiotap, 0, sizeof(*radiotap));
+ 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
+ 
+-		/* TODO: 4 bytes with receive status? */
+-		skb->len -= 4;
+ 	} else {
+ 		struct ieee80211_radiotap_header *radiotap;
+ 
+ 		/* TODO: use RX status to fill some radiotap data */
++		if (skb->len < 4 || pskb_trim(skb, skb->len - 4) ||
++		    skb_cow_head(skb, sizeof(*radiotap)))
++			goto drop;
+ 		radiotap = skb_push(skb, sizeof(*radiotap));
+ 		memset(radiotap, 0, sizeof(*radiotap));
+ 		radiotap->it_len = cpu_to_le16(sizeof(*radiotap));
+ 
+-		/* TODO: 4 bytes with receive status? */
+-		skb->len -= 4;
+ 	}
+ 
+ 	skb->dev = ifp->ndev;
+@@ -575,6 +582,9 @@
+ 	skb->protocol = htons(ETH_P_802_2);
+ 
+ 	brcmf_netif_rx(ifp, skb);
++	return;
++drop:
++	brcmu_pkt_buf_free_skb(skb);
+ }
+ 
+ static int brcmf_rx_hdrpull(struct brcmf_pub *drvr, struct sk_buff *skb,
