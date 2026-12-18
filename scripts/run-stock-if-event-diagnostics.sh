@@ -15,6 +15,9 @@ MODE=$3
 # INFO and EVENT bits; EVENT may produce payload dumps in the local kernel
 # journal. Only the filtered action/index/error lines are exported below.
 DEBUG_LEVEL=1028
+# Exact named modprobe options observed on this target in #46. No eval or
+# generic option forwarding; fail closed if configuration differs.
+MATCHED_OPTIONS=(roamoff=1 feature_disable=0x282000)
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OBS="$ROOT/scripts/verify-stock-runtime-trial.py"
 AUTO=/sys/bus/sdio/drivers_autoprobe
@@ -42,6 +45,17 @@ done
 [[ ! -d /sys/module/brcmfmac_wcc && ! -d /sys/module/brcmfmac_bca ]]
 [[ $(cat /sys/module/brcmfmac/parameters/debug) == 0 ]]
 grep -qx "CONFIG_BRCMDBG=y" "/lib/modules/$(uname -r)/build/.config"
+configured=$(modprobe -c | awk '$1 == "options" { name=$2; gsub(/-/, "_", name); if (name == "brcmfmac" || name == "brcmutil" || name == "brcmfmac_cyw") { $1=$1; print } }')
+[[ "$configured" == "options brcmfmac roamoff=1 feature_disable=0x282000" ]] || {
+    echo "MATCHED_OPTIONS=BLOCKED: unexpected modprobe options" >&2; exit 2;
+}
+if grep -Eq '(^|[[:space:]])(brcmfmac|brcmutil|brcmfmac[_-]cyw)\.[^[:space:]]+' /proc/cmdline; then
+    echo "MATCHED_OPTIONS=BLOCKED: module command-line options present" >&2; exit 2
+fi
+[[ $(cat /sys/module/brcmfmac/parameters/roamoff) == 1 ]] || {
+    echo "MATCHED_OPTIONS=BLOCKED: live stock roamoff not 1" >&2; exit 2;
+}
+echo "MATCHED_OPTIONS=PASS (roamoff=1 feature_disable=0x282000; feature_disable not exposed in sysfs)"
 # Recheck stock runtime evidence as the original user, including SSH tuple.
 observe() {
     runuser -u "$user" -- env SSH_CONNECTION="${SSH_CONNECTION:-}" \
@@ -111,7 +125,8 @@ cleanup() {
         if ((restore_rc || auto_rc)); then
             echo "ROLLBACK=BLOCKED: do not force unload; use physical recovery/reboot" >&2
             status=2
-        elif [[ $(cat /sys/module/brcmfmac/parameters/debug) == 0 ]] && observe rollback; then
+        elif [[ $(cat /sys/module/brcmfmac/parameters/debug) == 0 &&
+                $(cat /sys/module/brcmfmac/parameters/roamoff) == 1 ]] && observe rollback; then
             echo "STOCK_ROLLBACK_OBSERVATION=PASS"
         else
             echo "ROLLBACK_OBSERVATION=BLOCKED; review device before continuing" >&2
@@ -177,16 +192,18 @@ unbind_wifi
 remove_family
 if [[ "$MODE" == candidate ]]; then
     insmod "$TMP/brcmutil.ko"
-    insmod "$TMP/brcmfmac.ko" "debug=$DEBUG_LEVEL"
+    insmod "$TMP/brcmfmac.ko" "${MATCHED_OPTIONS[@]}" "debug=$DEBUG_LEVEL"
     insmod "$TMP/brcmfmac-cyw.ko"
     phase=candidate
 else
     modprobe --ignore-install brcmutil
-    modprobe --ignore-install brcmfmac "debug=$DEBUG_LEVEL"
+    modprobe --ignore-install brcmfmac "${MATCHED_OPTIONS[@]}" "debug=$DEBUG_LEVEL"
     modprobe --ignore-install brcmfmac_cyw
     phase=rollback
 fi
-[[ $(cat /sys/module/brcmfmac/parameters/debug) == "$DEBUG_LEVEL" ]]
+[[ $(cat /sys/module/brcmfmac/parameters/debug) == "$DEBUG_LEVEL" &&
+   $(cat /sys/module/brcmfmac/parameters/roamoff) == 1 ]]
+echo "TRIAL_LOAD_OPTIONS=PASS (explicit matched options; live roamoff and debug checked)"
 bind_wifi
 printf '1\n' > "$AUTO"
 wait_wifi
