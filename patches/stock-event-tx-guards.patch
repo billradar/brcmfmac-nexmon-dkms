@@ -1,0 +1,165 @@
+diff -ruN stage26-28/after27/brcmfmac/core.c stage26-28/edit/brcmfmac/core.c
+--- a/brcmfmac/core.c	2026-12-18 22:17:53.883882793 +0800
++++ b/brcmfmac/core.c	2026-12-18 22:17:53.983699048 +0800
+@@ -556,7 +556,7 @@
+ 	struct ethhdr *eh;
+ 	u16 type;
+ 
+-	if (!ifp) {
++	if (!ifp || !ifp->ndev || skb_headlen(txp) < ETH_HLEN) {
+ 		brcmu_pkt_buf_free_skb(txp);
+ 		return;
+ 	}
+diff -ruN stage26-28/after27/brcmfmac/fweh.c stage26-28/edit/brcmfmac/fweh.c
+--- a/brcmfmac/fweh.c	2026-12-06 08:09:31.000000000 +0800
++++ b/brcmfmac/fweh.c	2026-12-18 22:17:53.981106324 +0800
+@@ -101,14 +101,18 @@
+ 					 void *data)
+ {
+ 	struct brcmf_fweh_info *fweh;
++	brcmf_fweh_handler_t handler;
+ 	int err = -EINVAL;
+ 
+ 	if (ifp) {
+ 		fweh = ifp->drvr->fweh;
++		if (!fweh || fwcode >= fweh->num_event_codes)
++			return -EINVAL;
+ 
+-		/* handle the event if valid interface and handler */
+-		if (fweh->evt_handler[fwcode])
+-			err = fweh->evt_handler[fwcode](ifp, emsg, data);
++		/* Snapshot once; unregister can clear the slot concurrently. */
++		handler = READ_ONCE(fweh->evt_handler[fwcode]);
++		if (handler)
++			err = handler(ifp, emsg, data);
+ 		else
+ 			bphy_err(drvr, "unhandled fwevt %d ignored\n", fwcode);
+ 	} else {
+@@ -132,6 +136,9 @@
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
+ 
++	if (emsg->datalen < sizeof(*ifevent))
++		return;
++
+ 	brcmf_dbg(EVENT, "action: %u ifidx: %u bsscfgidx: %u flags: %u role: %u\n",
+ 		  ifevent->action, ifevent->ifidx, ifevent->bsscfgidx,
+ 		  ifevent->flags, ifevent->role);
+@@ -170,7 +177,7 @@
+ 			return;
+ 		if (!is_p2pdev)
+ 			brcmf_proto_add_if(drvr, ifp);
+-		if (!drvr->fweh->evt_handler[BRCMF_E_IF])
++		if (!READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF]))
+ 			if (brcmf_net_attach(ifp, false) < 0)
+ 				return;
+ 	}
+@@ -294,6 +301,7 @@
+ 		emsg.datalen = be32_to_cpu(emsg_be->datalen);
+ 		memcpy(emsg.addr, emsg_be->addr, ETH_ALEN);
+ 		memcpy(emsg.ifname, emsg_be->ifname, sizeof(emsg.ifname));
++		emsg.ifname[sizeof(emsg.ifname) - 1] = '\0';
+ 		emsg.ifidx = emsg_be->ifidx;
+ 		emsg.bsscfgidx = emsg_be->bsscfgidx;
+ 
+@@ -399,14 +407,17 @@
+ 	struct brcmf_fweh_info *fweh = drvr->fweh;
+ 	u32 evt_handler_idx;
+ 
++	if (!fweh || !handler)
++		return -EINVAL;
+ 	brcmf_fweh_map_event_code(fweh, code, &evt_handler_idx);
++	if (evt_handler_idx >= fweh->num_event_codes)
++		return -EINVAL;
+ 
+-	if (fweh->evt_handler[evt_handler_idx]) {
++	if (cmpxchg(&fweh->evt_handler[evt_handler_idx], NULL, handler)) {
+ 		bphy_err(drvr, "event code %d already registered\n", code);
+ 		return -ENOSPC;
+ 	}
+ 
+-	fweh->evt_handler[evt_handler_idx] = handler;
+ 	brcmf_dbg(TRACE, "event handler registered for %s\n",
+ 		  brcmf_fweh_event_name(code));
+ 	return 0;
+@@ -426,8 +437,12 @@
+ 
+ 	brcmf_dbg(TRACE, "event handler cleared for %s\n",
+ 		  brcmf_fweh_event_name(code));
++	if (!drvr->fweh)
++		return;
+ 	brcmf_fweh_map_event_code(drvr->fweh, code, &evt_handler_idx);
+-	drvr->fweh->evt_handler[evt_handler_idx] = NULL;
++	if (evt_handler_idx >= drvr->fweh->num_event_codes)
++		return;
++	WRITE_ONCE(drvr->fweh->evt_handler[evt_handler_idx], NULL);
+ }
+ 
+ /**
+@@ -443,7 +458,7 @@
+ 
+ 	memset(fweh->event_mask, 0, fweh->event_mask_len);
+ 	for (i = 0; i < fweh->num_event_codes; i++) {
+-		if (fweh->evt_handler[i]) {
++		if (READ_ONCE(fweh->evt_handler[i])) {
+ 			brcmf_fweh_map_fwevt_code(fweh, i, &code);
+ 			brcmf_dbg(EVENT, "enable event %s\n",
+ 				  brcmf_fweh_event_name(code));
+@@ -487,6 +502,9 @@
+ 	void *data;
+ 	u32 datalen;
+ 
++	if (!fweh || packet_len < sizeof(*event_packet))
++		return;
++
+ 	/* get event info */
+ 	fwevt_idx = get_unaligned_be32(&event_packet->msg.event_type);
+ 	datalen = get_unaligned_be32(&event_packet->msg.datalen);
+@@ -495,7 +513,7 @@
+ 	if (fwevt_idx >= fweh->num_event_codes)
+ 		return;
+ 
+-	if (fwevt_idx != BRCMF_E_IF && !fweh->evt_handler[fwevt_idx])
++	if (fwevt_idx != BRCMF_E_IF && !READ_ONCE(fweh->evt_handler[fwevt_idx]))
+ 		return;
+ 
+ 	if (datalen > BRCMF_DCMD_MAXLEN ||
+diff -ruN stage26-28/after27/brcmfmac/fwsignal.c stage26-28/edit/brcmfmac/fwsignal.c
+--- a/brcmfmac/fwsignal.c	2026-12-06 08:09:31.000000000 +0800
++++ b/brcmfmac/fwsignal.c	2026-12-18 22:17:53.984391933 +0800
+@@ -2051,6 +2051,9 @@
+ 	int rc;
+ 	u8 ifidx;
+ 	u8 data_offset;
++	bool requested;
++	u16 if_flags;
++	u32 htod;
+ 
+ 	entry = skcb->mac;
+ 	if (IS_ERR(entry))
+@@ -2061,11 +2064,15 @@
+ 	if (entry->suppressed)
+ 		entry->suppr_transit_count++;
+ 	ifidx = brcmf_skb_if_flags_get_field(skb, INDEX);
++	/* A successful bus submission transfers skb ownership. */
++	requested = brcmf_skb_if_flags_get_field(skb, REQUESTED);
++	if_flags = skcb->if_flags;
++	htod = skcb->htod;
+ 	brcmf_fws_unlock(fws);
+ 	rc = brcmf_proto_txdata(fws->drvr, ifidx, data_offset, skb);
+ 	brcmf_fws_lock(fws);
+ 	brcmf_dbg(DATA, "%s flags %X htod %X bus_tx %d\n", entry->name,
+-		  skcb->if_flags, skcb->htod, rc);
++		  if_flags, htod, rc);
+ 	if (rc < 0) {
+ 		entry->transit_count--;
+ 		if (entry->suppressed)
+@@ -2076,7 +2083,7 @@
+ 
+ 	fws->stats.pkt2bus++;
+ 	fws->stats.send_pkts[fifo]++;
+-	if (brcmf_skb_if_flags_get_field(skb, REQUESTED))
++	if (requested)
+ 		fws->stats.requested_sent[fifo]++;
+ 
+ 	return rc;
