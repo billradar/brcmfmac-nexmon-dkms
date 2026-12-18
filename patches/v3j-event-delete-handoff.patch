@@ -1,0 +1,143 @@
+diff -ruN stage19-22/base/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c	2026-12-17 14:08:16.000000000 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/cfg80211.c	2026-12-18 17:34:07.509030908 +0800
+@@ -6399,10 +6399,12 @@
+ 		return 0;
+ 
+ 	case BRCMF_E_IF_DEL:
++		/* Capture ownership under the lock before waking the waiter. */
+ 		spin_unlock(&event->vif_event_lock);
+-		/* event may not be upon user request */
+-		if (brcmf_cfg80211_vif_event_armed(cfg))
++		if (vif) {
+ 			wake_up(&event->vif_wq);
++			return BRCMF_FWEH_IF_DEL_HANDOFF;
++		}
+ 		return 0;
+ 
+ 	case BRCMF_E_IF_CHANGE:
+diff -ruN stage19-22/base/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c	2026-12-18 14:47:15.476650749 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c	2026-12-18 17:34:07.500704948 +0800
+@@ -104,15 +104,14 @@
+ 					 struct brcmf_event_msg *emsg,
+ 					 void *data)
+ {
+-	struct brcmf_fweh_info *fweh;
++	brcmf_fweh_handler_t handler;
+ 	int err = -EINVAL;
+ 
+ 	if (ifp) {
+-		fweh = &ifp->drvr->fweh;
+-
+-		/* handle the event if valid interface and handler */
+-		if (fweh->evt_handler[code])
+-			err = fweh->evt_handler[code](ifp, emsg, data);
++		/* One snapshot: unregister may clear the slot concurrently. */
++		handler = READ_ONCE(drvr->fweh.evt_handler[code]);
++		if (handler)
++			err = handler(ifp, emsg, data);
+ 		else
+ 			bphy_err(drvr, "unhandled event %d ignored\n", code);
+ 	} else {
+@@ -135,6 +134,7 @@
+ 	struct brcmf_if_event *ifevent = data;
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
++	int result;
+ 
+ 	if (emsg->datalen < sizeof(*ifevent))
+ 		return;
+@@ -177,7 +177,7 @@
+ 			return;
+ 		if (!is_p2pdev)
+ 			brcmf_proto_add_if(drvr, ifp);
+-		if (!drvr->fweh.evt_handler[BRCMF_E_IF])
++		if (!READ_ONCE(drvr->fweh.evt_handler[BRCMF_E_IF]))
+ 			if (brcmf_net_attach(ifp, false) < 0)
+ 				return;
+ 	}
+@@ -185,16 +185,15 @@
+ 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
+ 		brcmf_proto_reset_if(drvr, ifp);
+ 
+-	brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code, emsg,
+-				      data);
+-
+-	if (ifp && ifevent->action == BRCMF_E_IF_DEL) {
+-		bool armed = brcmf_cfg80211_vif_event_armed(drvr->config);
++	result = brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code,
++					      emsg, data);
+ 
+-		/* Default handling in case no-one waits for this event */
+-		if (!armed)
+-			brcmf_remove_interface(ifp, false);
+-	}
++	/* A woken waiter may already have destroyed ifp. Never recheck
++	 * armed state after handing off deletion to that waiter.
++	 */
++	if (ifevent->action == BRCMF_E_IF_DEL &&
++	    result != BRCMF_FWEH_IF_DEL_HANDOFF && ifp)
++		brcmf_remove_interface(ifp, false);
+ }
+ 
+ /**
+@@ -371,11 +370,12 @@
+ int brcmf_fweh_register(struct brcmf_pub *drvr, enum brcmf_fweh_event_code code,
+ 			brcmf_fweh_handler_t handler)
+ {
+-	if (drvr->fweh.evt_handler[code]) {
++	if ((unsigned int)code >= BRCMF_E_LAST || !handler)
++		return -EINVAL;
++	if (cmpxchg(&drvr->fweh.evt_handler[code], NULL, handler)) {
+ 		bphy_err(drvr, "event code %d already registered\n", code);
+ 		return -ENOSPC;
+ 	}
+-	drvr->fweh.evt_handler[code] = handler;
+ 	brcmf_dbg(TRACE, "event handler registered for %s\n",
+ 		  brcmf_fweh_event_name(code));
+ 	return 0;
+@@ -390,9 +390,11 @@
+ void brcmf_fweh_unregister(struct brcmf_pub *drvr,
+ 			   enum brcmf_fweh_event_code code)
+ {
++	if ((unsigned int)code >= BRCMF_E_LAST)
++		return;
+ 	brcmf_dbg(TRACE, "event handler cleared for %s\n",
+ 		  brcmf_fweh_event_name(code));
+-	drvr->fweh.evt_handler[code] = NULL;
++	WRITE_ONCE(drvr->fweh.evt_handler[code], NULL);
+ }
+ 
+ /**
+@@ -408,7 +410,7 @@
+ 
+ 	memset(eventmask, 0, sizeof(eventmask));
+ 	for (i = 0; i < BRCMF_E_LAST; i++) {
+-		if (ifp->drvr->fweh.evt_handler[i]) {
++		if (READ_ONCE(ifp->drvr->fweh.evt_handler[i])) {
+ 			brcmf_dbg(EVENT, "enable event %s\n",
+ 				  brcmf_fweh_event_name(i));
+ 			setbit(eventmask, i);
+@@ -459,7 +461,7 @@
+ 	if (code >= BRCMF_E_LAST)
+ 		return;
+ 
+-	if (code != BRCMF_E_IF && !fweh->evt_handler[code])
++	if (code != BRCMF_E_IF && !READ_ONCE(fweh->evt_handler[code]))
+ 		return;
+ 
+ 	if (datalen > BRCMF_DCMD_MAXLEN ||
+diff -ruN stage19-22/base/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h	2026-12-18 14:47:15.473939430 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h	2026-12-18 17:34:07.499952120 +0800
+@@ -288,6 +288,9 @@
+ 	u8 role;
+ };
+ 
++/* IF_DEL ownership transferred to the waiting cfg80211 caller. */
++#define BRCMF_FWEH_IF_DEL_HANDOFF 1
++
+ typedef int (*brcmf_fweh_handler_t)(struct brcmf_if *ifp,
+ 				    const struct brcmf_event_msg *evtmsg,
+ 				    void *data);
