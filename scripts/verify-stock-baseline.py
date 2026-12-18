@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Compile-only unmodified stock brcm80211 baseline and compare exact ABI."""
+"""Compile-only stock brcm80211 baseline or pinned local guards; compare exact ABI."""
 import argparse
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import runpy
 import shutil
 import subprocess
 import sys
@@ -98,7 +99,12 @@ def main():
     ap.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--source-only", action="store_true")
+    ap.add_argument("--local-guards", action="store_true",
+                    help="apply only the two pinned stock guard patches to the build copy")
     args = ap.parse_args()
+    if args.local_guards and (args.source_only or args.self_test):
+        ap.error("--local-guards requires an exact-target compile")
+    label = "GUARDS" if args.local_guards else "STOCK"
     if args.self_test:
         return self_test()
     if args.source is None:
@@ -154,6 +160,21 @@ def main():
                 shutil.copyfile(args.source / rel, p)
                 if sha(p) != digest:
                     raise ValueError("stock source changed during copy: " + str(rel))
+            applied = {}
+            changed = {}
+            if args.local_guards:
+                helper = runpy.run_path(str(ROOT / "scripts/verify-stock-local-guards.py"))
+                applied = helper["prepare_local_guards"](tree)
+                for rel, digest in files.items():
+                    actual = sha(tree / rel)
+                    if actual != digest:
+                        changed[str(rel)] = actual
+                expected = {"brcmfmac/bcdc.c", "brcmfmac/core.c",
+                            "brcmfmac/fweh.c", "brcmfmac/fwsignal.c"}
+                if set(changed) != expected:
+                    raise ValueError("unexpected guard source changes")
+                if {p.relative_to(tree) for p in tree.rglob("*") if p.is_file()} != set(files):
+                    raise ValueError("unexpected added or removed source files")
             # Exclude unrelated SoftMAC from this external build. Keep target
             # configuration for FullMAC, utilities and vendor modules.
             subprocess.run(["make", "-C", str(kdir), "M=" + str(tree),
@@ -161,12 +182,17 @@ def main():
             table = tree / "Module.symvers"
             built = symvers(table)
             failures = ["export mismatch: " + name for name in compare_exports(stock, built)]
-            report = {"target": TARGET, "mode": "stock-only compile; installation blocked",
+            report = {"target": TARGET,
+                      "mode": ("stock plus pinned local guards" if args.local_guards else "stock-only")
+                              + " compile; installation blocked",
                       "source_manifest_sha256": sha(MANIFEST),
                       "kernel_symvers_sha256": stock_hash,
                       "kernel_config_sha256": config_hash, "modules": {},
                       "stock_exports": sum(v[1] in MODULES for v in stock.values()),
                       "built_exports": len(built), "failures": failures}
+            if args.local_guards:
+                report["patches"] = applied
+                report["changed_source_sha256"] = changed
             shutil.copyfile(table, output / "Module.symvers")
             for name, rel in MODULES.items():
                 module = tree / rel
@@ -199,14 +225,14 @@ def main():
             if sha(stock_table) != stock_hash or sha(kdir / ".config") != config_hash:
                 failures.append("kernel header evidence changed")
             (output / "build-report.json").write_text(json.dumps(report, indent=2) + "\n")
-            print("STOCK_COMPILE_ONLY=PASS")
-            print(f"STOCK_EXPORTS={report['stock_exports']} BUILT_EXPORTS={len(built)}")
+            print(label + "_COMPILE_ONLY=PASS")
+            print(f"{label}_EXPORTS={report['stock_exports']} BUILT_EXPORTS={len(built)}")
             for failure in failures:
                 print("BLOCK:", failure)
-            print("STOCK_ABI=" + ("BLOCKED" if failures else "PASS"))
+            print(label + "_ABI=" + ("BLOCKED" if failures else "PASS"))
             return 1 if failures else 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        print("STOCK_BASELINE=BLOCKED:", exc, file=sys.stderr)
+        print(("GUARDS" if args.local_guards else "STOCK_BASELINE") + "=BLOCKED:", exc, file=sys.stderr)
         return 2
     finally:
         print("INSTALL_GATE=BLOCKED")
