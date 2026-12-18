@@ -1,0 +1,74 @@
+diff -ruN stage26-28/base/brcmfmac/bcdc.c stage26-28/after27/brcmfmac/bcdc.c
+--- a/brcmfmac/bcdc.c	2026-12-06 08:09:31.000000000 +0800
++++ b/brcmfmac/bcdc.c	2026-12-18 22:17:53.884091521 +0800
+@@ -287,7 +287,8 @@
+ 	brcmf_dbg(BCDC, "Enter\n");
+ 
+ 	/* Pop BCDC header used to convey priority for buses that don't */
+-	if (pktbuf->len <= BCDC_HEADER_LEN) {
++	if (pktbuf->len <= BCDC_HEADER_LEN ||
++	    skb_headlen(pktbuf) < BCDC_HEADER_LEN) {
+ 		brcmf_dbg(INFO, "rx data too short (%d <= %d)\n",
+ 			  pktbuf->len, BCDC_HEADER_LEN);
+ 		return -EBADE;
+@@ -295,6 +296,8 @@
+ 
+ 	trace_brcmf_bcdchdr(pktbuf->data);
+ 	h = (struct brcmf_proto_bcdc_header *)(pktbuf->data);
++	if ((h->data_offset << 2) > skb_headlen(pktbuf) - BCDC_HEADER_LEN)
++		return -EBADE;
+ 
+ 	tmp_if = brcmf_get_ifp(drvr, BCDC_GET_IF_IDX(h));
+ 	if (!tmp_if) {
+diff -ruN stage26-28/base/brcmfmac/core.c stage26-28/after27/brcmfmac/core.c
+--- a/brcmfmac/core.c	2026-12-07 22:48:14.000000000 +0800
++++ b/brcmfmac/core.c	2026-12-18 22:17:53.883882793 +0800
+@@ -86,9 +86,9 @@
+ 	}
+ 
+ 	ifp = NULL;
+-	bsscfgidx = drvr->if2bss[ifidx];
+-	if (bsscfgidx >= 0)
+-		ifp = drvr->iflist[bsscfgidx];
++	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
++	if (bsscfgidx >= 0 && bsscfgidx < BRCMF_MAX_IFS)
++		ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
+ 
+ 	return ifp;
+ }
+@@ -485,6 +485,8 @@
+ {
+ 	int ret;
+ 
++	/* The protocol may return without assigning the output. */
++	*ifp = NULL;
+ 	/* process and remove protocol-specific header */
+ 	ret = brcmf_proto_hdrpull(drvr, true, skb, ifp);
+ 
+@@ -495,6 +497,15 @@
+ 		return -ENODATA;
+ 	}
+ 
++	/* Do not interpret an incomplete Ethernet header. Keep the
++	 * existing FWS metadata pointers valid by not moving skb data here.
++	 */
++	if (skb_headlen(skb) < ETH_HLEN) {
++		(*ifp)->ndev->stats.rx_errors++;
++		brcmu_pkt_buf_free_skb(skb);
++		return -ENODATA;
++	}
++
+ 	skb->protocol = eth_type_trans(skb, (*ifp)->ndev);
+ 	return 0;
+ }
+@@ -859,6 +870,10 @@
+ 
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx, ifidx);
+ 
++	if (bsscfgidx < 0 || bsscfgidx >= BRCMF_MAX_IFS ||
++	    ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
++		return ERR_PTR(-EINVAL);
++
+ 	ifp = drvr->iflist[bsscfgidx];
+ 	/*
+ 	 * Delete the existing interface before overwriting it
