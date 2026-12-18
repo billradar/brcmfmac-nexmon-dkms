@@ -23,6 +23,12 @@ TARGET, MODULES = base["TARGET"], base["MODULES"]
 REQUIRED = {"brcmutil", "brcmfmac", "brcmfmac_cyw"}
 sha, run = base["sha"], base["run"]
 REPORT_SHA = "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf"
+GUARD_REPORT_SHA = "c869fae08ec45cbb07f22b2194fff52ff4b319d51edf9582666a37d337768156"
+REVIEWED_REPORTS = {
+    REPORT_SHA: ("full", "stock plus full safety stack compile; installation blocked",
+                 ["import set differs from installed: brcmfmac"]),
+    GUARD_REPORT_SHA: ("guards", "stock plus pinned local guards compile; installation blocked", []),
+}
 CANDIDATE_FIRMWARE_SHA = "095050ad579167710d43c772c205ab4a55c751726181b25499026f0d53580f5f"
 
 
@@ -68,11 +74,22 @@ def firmware_snapshot():
     return result
 
 
-def module_snapshot(evidence):
-    report_file = evidence / "build-report.json"
-    require(report_file.is_file() and not report_file.is_symlink() and sha(report_file) == REPORT_SHA,
-            "reviewed report mismatch")
-    report = json.loads(report_file.read_text())
+def reviewed_report(evidence):
+    path = evidence / "build-report.json"
+    require(path.is_file() and not path.is_symlink(), "missing regular report")
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    require(digest in REVIEWED_REPORTS, "unreviewed report SHA256")
+    report = json.loads(data)
+    _, mode, failures = REVIEWED_REPORTS[digest]
+    require(report["target"] == TARGET and report["mode"] == mode and
+            report["failures"] == failures and set(report["modules"]) == set(MODULES) and
+            report["stock_exports"] == report["built_exports"] == 33,
+            "unexpected reviewed report metadata")
+    return report, digest
+
+
+def module_snapshot(evidence, report):
     result = {}
     for name, rel in MODULES.items():
         artifact = evidence / Path(rel).name
@@ -172,7 +189,7 @@ def snapshot(evidence, management, wifi):
     path = ssh_path(management, os.environ.get("SSH_CONNECTION", ""))
     require(shutil.disk_usage(evidence).free >= 512 * 1024**2, "less than 512 MiB free")
     kdir = Path("/lib/modules") / TARGET / "build"
-    report = json.loads((evidence / "build-report.json").read_text())
+    report, report_digest = reviewed_report(evidence)
     require(sha(kdir / "Module.symvers") == report["kernel_symvers_sha256"] and
             sha(kdir / ".config") == report["kernel_config_sha256"], "kernel build evidence changed")
     return {
@@ -180,7 +197,7 @@ def snapshot(evidence, management, wifi):
         "management_iface": management, "ssh_route_iface": path["route_iface"],
         "management_path": path, "wifi_iface": wifi,
         "live_firmware": firmware_version(wifi), "firmware_files": firmware_snapshot(),
-        "modules": module_snapshot(evidence), "report_sha256": REPORT_SHA,
+        "modules": module_snapshot(evidence, report), "report_sha256": report_digest,
     }
 
 
