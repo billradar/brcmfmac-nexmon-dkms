@@ -22,6 +22,10 @@ PATCHES = [
     ("v3f-rx-reorder-ownership.patch", "4dc86d3695aaf3d42bad7521cd321b8abc6d8762ec7ae0da46123793606e10e4"),
     ("v3h-duplicate-interface-cleanup.patch", "78ca7d5a53ca02defa939fca189313b7dbd01d259de152e0c4b60423cf8ab637"),
     ("v3i-bcdc-rx-admission.patch", "0629007ea319b61ccf00f684fb6f8f98ddcc3b906e360c8f8407ae976142e059"),
+    ("v3j-event-delete-handoff.patch", "7575e6e110d44806a3e3bf7e42920e62af6e757697c3d616bb9e9514ce8c54b3"),
+    ("v3k-tx-ownership.patch", "8455cc47e7072c5024072e5ff770eeaf807076057fe6aadb03281f770d4f824f"),
+    ("v3l-registration-failure.patch", "06e349cd703341f816f387e005fdf230cf781f46ffe8ed9f04ce3b62559ec409"),
+    ("v3m-rx-lock-contract.patch", "20f7d791af36616a32e572e03f97ee5f842a7a51101a2a0268aacfefa8ae5cea"),
 ]
 TARGET = "6.18.67+rpt-rpi-v8"
 
@@ -83,7 +87,7 @@ def main():
             subprocess.run(["git", "apply", "--check", "--whitespace=error", str(patch)], cwd=work, check=True)
             subprocess.run(["git", "apply", str(patch)], cwd=work, check=True)
         for test in ("test-rx-reorder-accounting.py", "test-rx-reorder-window.py",
-                     "test-bcdc-rx-admission.py"):
+                     "test-bcdc-rx-admission.py", "test-lifetime-followups.py"):
             subprocess.run([sys.executable, str(ROOT / "scripts" / test), str(tree)], check=True)
         print("STACK_VERIFY=PASS (text and host stub tests only)")
         if args.compile:
