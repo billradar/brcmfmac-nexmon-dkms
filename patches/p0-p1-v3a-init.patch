@@ -1,0 +1,57 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -192,7 +192,7 @@
+ 	ifp = NULL;
+ 	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
+ 	if (bsscfgidx >= 0 && bsscfgidx < BRCMF_MAX_IFS)
+-		ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
++		ifp = smp_load_acquire(&drvr->iflist[bsscfgidx]);
+ 
+ 	return ifp;
+ }
+@@ -582,6 +582,8 @@
+ {
+ 	int ret;
+ 
++	/* Header parsing may fail without assigning the output pointer. */
++	*ifp = NULL;
+ 	/* process and remove protocol-specific header */
+ 	ret = brcmf_proto_hdrpull(drvr, true, skb, ifp);
+ 
+@@ -1040,6 +1042,10 @@
+ 	struct net_device *ndev;
+ 
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx, ifidx);
++
++	if (bsscfgidx < 0 || bsscfgidx >= BRCMF_MAX_IFS ||
++	    ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
++		return ERR_PTR(-EINVAL);
+ 
+ 	ifp = drvr->iflist[bsscfgidx];
+ 	/*
+@@ -1077,13 +1083,9 @@
+ 		ndev->needs_free_netdev = true;
+ 		ifp = netdev_priv(ndev);
+ 		ifp->ndev = ndev;
+-		/* store mapping ifidx to bsscfgidx */
+-		if (drvr->if2bss[ifidx] == BRCMF_BSSIDX_INVALID)
+-			drvr->if2bss[ifidx] = bsscfgidx;
+ 	}
+ 
+ 	ifp->drvr = drvr;
+-	drvr->iflist[bsscfgidx] = ifp;
+ 	ifp->ifidx = ifidx;
+ 	ifp->bsscfgidx = bsscfgidx;
+ 
+@@ -1092,6 +1094,11 @@
+ 
+ 	if (mac_addr != NULL)
+ 		memcpy(ifp->mac_addr, mac_addr, ETH_ALEN);
++
++	/* Publish the initialized core object before exposing its mapping. */
++	smp_store_release(&drvr->iflist[bsscfgidx], ifp);
++	if (ifp->ndev && READ_ONCE(drvr->if2bss[ifidx]) == BRCMF_BSSIDX_INVALID)
++		WRITE_ONCE(drvr->if2bss[ifidx], bsscfgidx);
+ 
+ 	brcmf_dbg(TRACE, " ==== pid:%x, if:%s (%pM) created ===\n",
+ 		  current->pid, name, ifp->mac_addr);
