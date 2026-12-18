@@ -16,7 +16,7 @@ SCAN=0
 ASSOC=0
 if [[ $4 == --confirm-association-diagnostics ]]; then
     ASSOC=1
-    [[ "$MODE" == candidate && -t 0 && -t 1 ]] || { echo "ASSOCIATION=BLOCKED: candidate and interactive terminal required" >&2; exit 2; }
+    [[ -t 0 && -t 1 ]] || { echo "ASSOCIATION=BLOCKED: interactive terminal required" >&2; exit 2; }
     command -v nmcli >/dev/null
     command -v iw >/dev/null
     command -v timeout >/dev/null
@@ -93,16 +93,28 @@ fi
 CON_UUID=""
 if ((ASSOC)); then
     export LC_ALL=C
-    # Narrow to the tested IPv4 LAN, and reject overlap with other interfaces.
-    python3 - <<'PYIP'
-import ipaddress, json, subprocess
-net = ipaddress.ip_network("192.168.2.0/24")
+    # Explicit owner-selected private test LAN, still rejecting overlapping interfaces.
+    printf 'Enter authorized private test subnet (CIDR): '
+    IFS= read -r TEST_NET
+    printf 'Enter router IPv4 address in test subnet: '
+    IFS= read -r TEST_PEER
+    python3 - "$TEST_NET" "$TEST_PEER" <<'PYIP'
+import ipaddress, json, subprocess, sys
+try:
+    net = ipaddress.IPv4Network(sys.argv[1])
+    peer = ipaddress.IPv4Address(sys.argv[2])
+except ValueError:
+    raise SystemExit("ASSOCIATION=BLOCKED: invalid IPv4 network or router")
+private = [ipaddress.IPv4Network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+if not (16 <= net.prefixlen <= 30 and any(net.subnet_of(n) for n in private)
+        and peer in net and peer not in (net.network_address, net.broadcast_address)):
+    raise SystemExit("ASSOCIATION=BLOCKED: require private subnet and usable router address")
 for dev in json.loads(subprocess.check_output(["ip", "-4", "-j", "addr", "show"])):
     if dev["ifname"] == "wlan0":
         continue
     for a in dev.get("addr_info", []):
         if ipaddress.ip_interface(f'{a["local"]}/{a["prefixlen"]}').network.overlaps(net):
-            raise SystemExit("ASSOCIATION=BLOCKED: test subnet overlaps existing interface; use separate LAN")
+            raise SystemExit("ASSOCIATION=BLOCKED: test subnet overlaps " + dev["ifname"] + "; use separate LAN")
 PYIP
     profile_types=$(nmcli -t -f TYPE connection show)
     if grep -Exq 'wifi|802-11-wireless' <<< "$profile_types"; then
@@ -283,9 +295,10 @@ if ((ASSOC)); then
     timeout --foreground -k 5s 65s nmcli --ask --wait 45 connection up uuid "$CON_UUID"
     nmcli -t -f UUID,DEVICE connection show --active | grep -Fxq "$CON_UUID:wlan0"
     iw dev wlan0 link | grep -q '^Connected to '
-    python3 - <<'PYROUTE'
-import ipaddress, json, subprocess
-net = ipaddress.ip_network("192.168.2.0/24")
+    python3 - "$TEST_NET" "$TEST_PEER" <<'PYROUTE'
+import ipaddress, json, subprocess, sys
+net = ipaddress.IPv4Network(sys.argv[1])
+peer = ipaddress.IPv4Address(sys.argv[2])
 def ip(*args):
     return json.loads(subprocess.check_output(["ip", *args]))
 a = ip("-4", "-j", "addr", "show", "dev", "wlan0")[0]["addr_info"]
@@ -294,7 +307,7 @@ if len(a) != 1 or ipaddress.ip_interface(f'{a[0]["local"]}/{a[0]["prefixlen"]}')
 for family in ("-4", "-6"):
     if any(r.get("dst") == "default" for r in ip(family, "-j", "route", "show", "table", "all", "dev", "wlan0")):
         raise SystemExit("WIFI_ROUTE_ISOLATION=BLOCKED: Wi-Fi default route present")
-r = ip("-4", "-j", "route", "get", "192.168.2.1", "oif", "wlan0")
+r = ip("-4", "-j", "route", "get", str(peer), "oif", "wlan0")
 if len(r) != 1 or r[0].get("dev") != "wlan0":
     raise SystemExit("WIFI_ROUTE_ISOLATION=BLOCKED: gateway path not Wi-Fi")
 print("WIFI_ROUTE_ISOLATION=PASS")
@@ -302,7 +315,7 @@ PYROUTE
     observe "$phase"
     echo "WIFI_ASSOCIATION=PASS"
     mark ping_start
-    ping -I wlan0 -c 5 -W 2 -w 20 192.168.2.1
+    ping -I wlan0 -c 5 -W 2 -w 20 "$TEST_PEER"
     mark ping_end
     echo "WIFI_PING=PASS (at least one response; review loss statistics)"
     sleep 15
