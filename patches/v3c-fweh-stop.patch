@@ -1,0 +1,116 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -1494,6 +1494,8 @@
+ 
+ fail:
+ 	bphy_err(drvr, "failed: %d\n", ret);
++	/* No event handler may use the interfaces after this cleanup. */
++	brcmf_fweh_stop(drvr);
+ 	if (drvr->config) {
+ 		brcmf_cfg80211_detach(drvr->config);
+ 		drvr->config = NULL;
+@@ -1646,6 +1648,9 @@
+ 
+ 	brcmf_bus_change_state(bus_if, BRCMF_BUS_DOWN);
+ 
++	/* Drain firmware event handlers before destroying any interface. */
++	brcmf_fweh_stop(drvr);
++
+ 	/* Clear the global pointer before removing interfaces so
+ 	 * nexmon_nl_ioctl_handler() cannot dereference freed memory during
+ 	 * the teardown/recovery window. */
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.c
+@@ -87,9 +87,15 @@
+ 	ulong flags;
+ 
+ 	spin_lock_irqsave(&fweh->evt_q_lock, flags);
++	if (fweh->stopping) {
++		spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++		kfree(event);
++		return;
++	}
+ 	list_add_tail(&event->q, &fweh->event_q);
+-	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++	/* Serialize queueing the work with closing the queue. */
+ 	schedule_work(&fweh->event_work);
++	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
+ }
+ 
+ static int brcmf_fweh_call_event_handler(struct brcmf_pub *drvr,
+@@ -293,6 +299,39 @@
+ 	INIT_WORK(&fweh->event_work, brcmf_fweh_event_worker);
+ 	spin_lock_init(&fweh->evt_q_lock);
+ 	INIT_LIST_HEAD(&fweh->event_q);
++	fweh->stopping = false;
++}
++
++/**
++ * brcmf_fweh_stop() - close and drain the event queue before interface teardown.
++ *
++ * @drvr: driver information object.
++ *
++ * Call in process context without locks needed by event handlers. The bus
++ * must still be stopped before the driver object itself can be freed.
++ */
++void brcmf_fweh_stop(struct brcmf_pub *drvr)
++{
++	struct brcmf_fweh_info *fweh = &drvr->fweh;
++	struct brcmf_fweh_queue_item *event, *tmp;
++	unsigned long flags;
++	LIST_HEAD(pending);
++
++	if (!fweh->event_work.func)
++		return;
++
++	spin_lock_irqsave(&fweh->evt_q_lock, flags);
++	fweh->stopping = true;
++	list_splice_init(&fweh->event_q, &pending);
++	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++
++	/* No producer can schedule new work after closing the queue. */
++	cancel_work_sync(&fweh->event_work);
++
++	list_for_each_entry_safe(event, tmp, &pending, q) {
++		list_del(&event->q);
++		kfree(event);
++	}
+ }
+ 
+ /**
+@@ -306,8 +345,7 @@
+ 
+ 	/* cancel the worker if initialized */
+ 	if (fweh->event_work.func) {
+-		cancel_work_sync(&fweh->event_work);
+-		WARN_ON(!list_empty(&fweh->event_q));
++		brcmf_fweh_stop(drvr);
+ 		memset(fweh->evt_handler, 0, sizeof(fweh->evt_handler));
+ 	}
+ }
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fweh.h
+@@ -296,6 +296,7 @@
+  * struct brcmf_fweh_info - firmware event handling information.
+  *
+  * @p2pdev_setup_ongoing: P2P device creation in progress.
++ * @stopping: event queue closed, protected by evt_q_lock.
+  * @event_work: event worker.
+  * @evt_q_lock: lock for event queue protection.
+  * @event_q: event queue.
+@@ -303,6 +304,7 @@
+  */
+ struct brcmf_fweh_info {
+ 	bool p2pdev_setup_ongoing;
++	bool stopping;
+ 	struct work_struct event_work;
+ 	spinlock_t evt_q_lock;
+ 	struct list_head event_q;
+@@ -314,6 +316,7 @@
+ const char *brcmf_fweh_event_name(enum brcmf_fweh_event_code code);
+ 
+ void brcmf_fweh_attach(struct brcmf_pub *drvr);
++void brcmf_fweh_stop(struct brcmf_pub *drvr);
+ void brcmf_fweh_detach(struct brcmf_pub *drvr);
+ int brcmf_fweh_register(struct brcmf_pub *drvr, enum brcmf_fweh_event_code code,
+ 			int (*handler)(struct brcmf_if *ifp,
