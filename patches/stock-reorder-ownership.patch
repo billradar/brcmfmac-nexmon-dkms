@@ -1,0 +1,256 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -27,6 +27,7 @@
+ #include "fwil.h"
+ #include "feature.h"
+ #include "proto.h"
++#include "bcdc.h"
+ #include "pcie.h"
+ #include "common.h"
+ 
+@@ -689,6 +690,7 @@
+ 
+ 	ndev->priv_destructor = brcmf_cfg80211_free_netdev;
+ 	brcmf_dbg(INFO, "%s: Broadcom Dongle Host Driver\n", ndev->name);
++	brcmf_proto_bcdc_reorder_if(ifp, true);
+ 	return 0;
+ 
+ fail:
+@@ -699,6 +701,8 @@
+ 
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
++	brcmf_proto_bcdc_reorder_if(netdev_priv(ndev), false);
++
+ 	if (ndev->reg_state == NETREG_REGISTERED) {
+ 		if (locked)
+ 			cfg80211_unregister_netdevice(ndev);
+@@ -854,6 +858,7 @@
+ 
+ 	brcmf_dbg(INFO, "%s: Broadcom Dongle Host Driver\n", ndev->name);
+ 
++	brcmf_proto_bcdc_reorder_if(ifp, true);
+ 	return 0;
+ 
+ fail:
+--- a/brcmfmac/bcdc.c
++++ b/brcmfmac/bcdc.c
+@@ -406,6 +406,22 @@
+ 	brcmf_fws_rxreorder(ifp, skb);
+ }
+ 
++/* May be called on a partial attach or after protocol detach. */
++void brcmf_proto_bcdc_reorder_if(struct brcmf_if *ifp, bool start)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	struct brcmf_bcdc *bcdc;
++
++	if (drvr->bus_if->proto_type != BRCMF_PROTO_BCDC ||
++	    !drvr->proto || !drvr->proto->pd)
++		return;
++	bcdc = drvr->proto->pd;
++	if (start)
++		brcmf_fws_reorder_start(bcdc->fws, ifp);
++	else
++		brcmf_fws_reorder_stop(bcdc->fws, ifp);
++}
++
+ static void
+ brcmf_proto_bcdc_add_if(struct brcmf_if *ifp)
+ {
+--- a/brcmfmac/bcdc.h
++++ b/brcmfmac/bcdc.h
+@@ -11,10 +11,12 @@
+ void brcmf_proto_bcdc_txflowblock(struct device *dev, bool state);
+ void brcmf_proto_bcdc_txcomplete(struct device *dev, struct sk_buff *txp,
+ 				 bool success);
++void brcmf_proto_bcdc_reorder_if(struct brcmf_if *ifp, bool start);
+ struct brcmf_fws_info *drvr_to_fws(struct brcmf_pub *drvr);
+ #else
+ static inline int brcmf_proto_bcdc_attach(struct brcmf_pub *drvr) { return 0; }
+ static inline void brcmf_proto_bcdc_detach(struct brcmf_pub *drvr) {}
++static inline void brcmf_proto_bcdc_reorder_if(struct brcmf_if *ifp, bool start) {}
+ #endif
+ 
+ #endif /* BRCMFMAC_BCDC_H */
+--- a/brcmfmac/fwsignal.c
++++ b/brcmfmac/fwsignal.c
+@@ -479,6 +479,11 @@
+ 
+ struct brcmf_fws_info {
+ 	struct brcmf_pub *drvr;
++	/* Private RX reorder state: no shared core layout changes. */
++	spinlock_t reorder_lock;
++	bool reorder_closed;
++	struct brcmf_if *reorder_active[BRCMF_MAX_IFS];
++	struct brcmf_if *reorder_owner[BRCMF_AMPDU_RX_REORDER_MAXFLOWS];
+ 	spinlock_t spinlock;
+ 	ulong flags;
+ 	struct brcmf_fws_stats stats;
+@@ -1684,7 +1689,65 @@
+ 	return rfi;
+ }
+ 
+-void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
++/* Unpublish first. Detached flows are freed outside the lock. */
++static void brcmf_fws_reorder_purge(struct brcmf_fws_info *fws,
++				    struct brcmf_if *owner)
++{
++	struct brcmf_ampdu_rx_reorder *rfi;
++	unsigned int flow, slot;
++	unsigned long flags;
++
++	for (flow = 0; flow < ARRAY_SIZE(fws->reorder_owner); flow++) {
++		spin_lock_irqsave(&fws->reorder_lock, flags);
++		if (owner && fws->reorder_owner[flow] != owner) {
++			spin_unlock_irqrestore(&fws->reorder_lock, flags);
++			continue;
++		}
++		rfi = fws->drvr->reorder_flows[flow];
++		fws->drvr->reorder_flows[flow] = NULL;
++		fws->reorder_owner[flow] = NULL;
++		spin_unlock_irqrestore(&fws->reorder_lock, flags);
++		if (!rfi)
++			continue;
++		for (slot = 0; slot <= rfi->max_idx; slot++)
++			if (rfi->pktslots[slot])
++				brcmu_pkt_buf_free_skb(rfi->pktslots[slot]);
++		kfree(rfi);
++	}
++}
++
++void brcmf_fws_reorder_start(struct brcmf_fws_info *fws, struct brcmf_if *ifp)
++{
++	unsigned long flags;
++	int idx = ifp->bsscfgidx;
++
++	if (!fws || idx < 0 || idx >= BRCMF_MAX_IFS)
++		return;
++	spin_lock_irqsave(&fws->reorder_lock, flags);
++	if (!fws->reorder_closed && !fws->reorder_active[idx])
++		fws->reorder_active[idx] = ifp;
++	spin_unlock_irqrestore(&fws->reorder_lock, flags);
++}
++
++void brcmf_fws_reorder_stop(struct brcmf_fws_info *fws, struct brcmf_if *ifp)
++{
++	unsigned long flags;
++	unsigned int i;
++
++	if (!fws)
++		return;
++	spin_lock_irqsave(&fws->reorder_lock, flags);
++	for (i = 0; i < ARRAY_SIZE(fws->reorder_active); i++)
++		if (!ifp || fws->reorder_active[i] == ifp)
++			fws->reorder_active[i] = NULL;
++	if (!ifp)
++		fws->reorder_closed = true;
++	spin_unlock_irqrestore(&fws->reorder_lock, flags);
++	brcmf_fws_reorder_purge(fws, ifp);
++}
++
++static void brcmf_fws_rxreorder_locked(struct brcmf_fws_info *fws,
++				      struct brcmf_if *ifp, struct sk_buff *pkt)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 	u8 *reorder_data;
+@@ -1705,7 +1768,11 @@
+ 		return;
+ 	}
+ 
+-	rfi = ifp->drvr->reorder_flows[flow_id];
++	rfi = drvr->reorder_flows[flow_id];
++	if (rfi && fws->reorder_owner[flow_id] != ifp) {
++		brcmu_pkt_buf_free_skb(pkt);
++		return;
++	}
+ 	if (flags & BRCMF_RXREORDER_DEL_FLOW) {
+ 		brcmf_dbg(INFO, "flow-%d: delete\n",
+ 			  flow_id);
+@@ -1721,8 +1788,9 @@
+ 					     &reorder_list);
+ 		/* add the last packet */
+ 		__skb_queue_tail(&reorder_list, pkt);
++		drvr->reorder_flows[flow_id] = NULL;
++		fws->reorder_owner[flow_id] = NULL;
+ 		kfree(rfi);
+-		ifp->drvr->reorder_flows[flow_id] = NULL;
+ 		goto netif_rx;
+ 	}
+ 	/* Validate only indices consumed by this event, against the
+@@ -1747,6 +1815,7 @@
+ 			return;
+ 		}
+ 		drvr->reorder_flows[flow_id] = rfi;
++		fws->reorder_owner[flow_id] = ifp;
+ 	}
+ 	if (flags & BRCMF_RXREORDER_NEW_HOLE) {
+ 		struct brcmf_ampdu_rx_reorder *new_rfi = NULL;
+@@ -1852,6 +1921,30 @@
+ 	}
+ }
+ 
++/* The caller still owns the lifetime of ifp before entering here.
++ * The private lock serializes reorder delivery with interface stop.
++ */
++void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
++{
++	struct brcmf_fws_info *fws = drvr_to_fws(ifp->drvr);
++	unsigned long flags;
++	unsigned int i;
++
++	if (!fws) {
++		brcmu_pkt_buf_free_skb(pkt);
++		return;
++	}
++	spin_lock_irqsave(&fws->reorder_lock, flags);
++	for (i = 0; i < ARRAY_SIZE(fws->reorder_active); i++)
++		if (fws->reorder_active[i] == ifp)
++			break;
++	if (fws->reorder_closed || i == ARRAY_SIZE(fws->reorder_active))
++		brcmu_pkt_buf_free_skb(pkt);
++	else
++		brcmf_fws_rxreorder_locked(fws, ifp, pkt);
++	spin_unlock_irqrestore(&fws->reorder_lock, flags);
++}
++
+ void brcmf_fws_hdrpull(struct brcmf_if *ifp, s16 siglen, struct sk_buff *skb)
+ {
+ 	struct brcmf_skb_reorder_data *rd;
+@@ -2208,6 +2301,8 @@
+ 	struct brcmf_fws_mac_descriptor *entry = ifp->fws_desc;
+ 	struct brcmf_fws_info *fws = drvr_to_fws(ifp->drvr);
+ 
++	brcmf_fws_reorder_stop(fws, ifp);
++
+ 	if (!entry)
+ 		return;
+ 
+@@ -2378,6 +2473,7 @@
+ 	}
+ 
+ 	spin_lock_init(&fws->spinlock);
++	spin_lock_init(&fws->reorder_lock);
+ 
+ 	/* store drvr reference */
+ 	fws->drvr = drvr;
+@@ -2467,6 +2563,8 @@
+ 	if (!fws)
+ 		return;
+ 
++	brcmf_fws_reorder_stop(fws, NULL);
++
+ 	if (fws->fws_wq)
+ 		destroy_workqueue(fws->fws_wq);
+ 
+--- a/brcmfmac/fwsignal.h
++++ b/brcmfmac/fwsignal.h
+@@ -43,6 +43,8 @@
+ void brcmf_fws_bustxcomplete(struct brcmf_fws_info *fws, struct sk_buff *skb,
+ 			     bool success);
+ void brcmf_fws_bus_blocked(struct brcmf_pub *drvr, bool flow_blocked);
++void brcmf_fws_reorder_start(struct brcmf_fws_info *fws, struct brcmf_if *ifp);
++void brcmf_fws_reorder_stop(struct brcmf_fws_info *fws, struct brcmf_if *ifp);
+ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *skb);
+ 
+ #endif /* FWSIGNAL_H_ */
