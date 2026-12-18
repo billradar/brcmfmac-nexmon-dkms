@@ -3,8 +3,8 @@
 # Run only after explicit approval and with a physical recovery option.
 set -Eeuo pipefail
 
-if [[ $EUID != 0 || $# != 4 || (  $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics && $4 != --confirm-association-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
-    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics|--confirm-association-diagnostics}" >&2
+if [[ $EUID != 0 || $# != 4 || (  $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics && $4 != --confirm-association-diagnostics && $4 != --confirm-stability-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
+    echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics|--confirm-association-diagnostics|--confirm-stability-diagnostics}" >&2
     exit 2
 fi
 user=${SUDO_USER:-}
@@ -14,7 +14,9 @@ BASE=$(realpath -e "$2")
 MODE=$3
 SCAN=0
 ASSOC=0
-if [[ $4 == --confirm-association-diagnostics ]]; then
+STABILITY=0
+if [[ $4 == --confirm-stability-diagnostics ]]; then STABILITY=1; fi
+if [[ $4 == --confirm-association-diagnostics || $4 == --confirm-stability-diagnostics ]]; then
     ASSOC=1
     [[ -t 0 && -t 1 ]] || { echo "ASSOCIATION=BLOCKED: interactive terminal required" >&2; exit 2; }
     command -v nmcli >/dev/null
@@ -293,6 +295,7 @@ if ((ASSOC)); then
         ipv4.ignore-auto-routes yes ipv4.ignore-auto-dns yes \
         ipv4.route-metric 60000 ipv6.method disabled >/dev/null
     timeout --foreground -k 5s 65s nmcli --ask --wait 45 connection up uuid "$CON_UUID"
+    check_association_path() {
     nmcli -t -f UUID,DEVICE connection show --active | grep -Fxq "$CON_UUID:wlan0"
     iw dev wlan0 link | grep -q '^Connected to '
     python3 - "$TEST_NET" "$TEST_PEER" <<'PYROUTE'
@@ -313,14 +316,39 @@ if len(r) != 1 or r[0].get("dev") != "wlan0":
 print("WIFI_ROUTE_ISOLATION=PASS")
 PYROUTE
     observe "$phase"
+    }
+    check_association_path
     echo "WIFI_ASSOCIATION=PASS"
     mark ping_start
     ping -I wlan0 -c 5 -W 2 -w 20 "$TEST_PEER"
     mark ping_end
     echo "WIFI_PING=PASS (at least one response; review loss statistics)"
-    sleep 15
-    iw dev wlan0 link | grep -q '^Connected to '
-    observe "$phase"
+    if ((STABILITY)); then
+        mark stability_start
+        stability_start=$SECONDS
+        for ((round=1; round<=10; round++)); do
+            check_association_path
+            if ! result=$(ping -I wlan0 -c 5 -W 2 -w 20 "$TEST_PEER"); then
+                printf '%s\n' "$result"
+                echo "WIFI_STABILITY=BLOCKED (ping failed; round=$round)" >&2
+                exit 2
+            fi
+            printf '%s\n' "$result"
+            if ! grep -Fq '5 packets transmitted, 5 received, 0% packet loss' <<< "$result"; then
+                echo "WIFI_STABILITY=BLOCKED (packet loss; round=$round)" >&2
+                exit 2
+            fi
+            echo "WIFI_STABILITY_ROUND=PASS ($round/10; 5/5)"
+            remaining=$((stability_start + round * 30 - SECONDS))
+            if ((remaining > 0)); then sleep "$remaining"; fi
+        done
+        check_association_path
+        mark stability_end
+        echo "WIFI_STABILITY=PASS (10 rounds; 50/50 sampled pings; elapsed=$((SECONDS-stability_start))s)"
+    else
+        sleep 15
+        check_association_path
+    fi
     echo "WIFI_ASSOCIATION_OBSERVATION=PASS"
 fi
 # Identical short, non-association observation for both variants.
