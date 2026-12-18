@@ -1,0 +1,55 @@
+diff -ruN stage19-22/after19/patches/driver/brcmfmac_6.18.y-nexmon/core.c stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:29:48.363947625 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:34:07.564932767 +0800
+@@ -722,6 +722,12 @@
+ 	struct ethhdr *eh;
+ 	u16 type;
+ 
++	/* Completion may arrive after the interface lookup has failed. */
++	if (!ifp || !ifp->ndev || !pskb_may_pull(txp, ETH_HLEN)) {
++		brcmu_pkt_buf_free_skb(txp);
++		return;
++	}
++
+ 	eh = (struct ethhdr *)(txp->data);
+ 	type = ntohs(eh->h_proto);
+ 
+diff -ruN stage19-22/after19/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c stage19-22/edit/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c	2026-12-18 14:47:15.494369857 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c	2026-12-18 17:34:07.563851689 +0800
+@@ -2108,6 +2108,9 @@
+ 	int rc;
+ 	u8 ifidx;
+ 	u8 data_offset;
++	bool requested;
++	u16 if_flags;
++	u32 htod;
+ 
+ 	entry = skcb->mac;
+ 	if (IS_ERR(entry))
+@@ -2118,11 +2121,15 @@
+ 	if (entry->suppressed)
+ 		entry->suppr_transit_count++;
+ 	ifidx = brcmf_skb_if_flags_get_field(skb, INDEX);
++	/* A successful bus submission transfers ownership of skb. */
++	requested = brcmf_skb_if_flags_get_field(skb, REQUESTED);
++	if_flags = skcb->if_flags;
++	htod = skcb->htod;
+ 	brcmf_fws_unlock(fws);
+ 	rc = brcmf_proto_txdata(fws->drvr, ifidx, data_offset, skb);
+ 	brcmf_fws_lock(fws);
+ 	brcmf_dbg(DATA, "%s flags %X htod %X bus_tx %d\n", entry->name,
+-		  skcb->if_flags, skcb->htod, rc);
++		  if_flags, htod, rc);
+ 	if (rc < 0) {
+ 		entry->transit_count--;
+ 		if (entry->suppressed)
+@@ -2133,7 +2140,7 @@
+ 
+ 	fws->stats.pkt2bus++;
+ 	fws->stats.send_pkts[fifo]++;
+-	if (brcmf_skb_if_flags_get_field(skb, REQUESTED))
++	if (requested)
+ 		fws->stats.requested_sent[fifo]++;
+ 
+ 	return rc;
