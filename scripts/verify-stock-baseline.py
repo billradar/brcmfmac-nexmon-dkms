@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile-only stock brcm80211 baseline or pinned local guards; compare exact ABI."""
+"""Compile-only stock brcm80211 baseline, local guards or full safety stack; compare exact ABI."""
 import argparse
 import hashlib
 import json
@@ -81,6 +81,51 @@ def compare_exports(stock, built):
     return [name for name in sorted(wanted.keys() | built.keys())
             if wanted.get(name) != built.get(name)]
 
+FULL_PATCHES = (
+    ("stock-reorder-window.patch", "80aac0780ca858f3beb0574ae419295f8be9e2583f4701c345c5f9714b0ca7d6"),
+    ("stock-reorder-ownership.patch", "6b95cd232f98cd0fe0e13f40ce8b5d04000d7c6cb610a39eab433d381ef26dae"),
+    ("stock-rx-interface-lifetime.patch", "a9bb2c48fe85f6402a12466e1bf775942b9f9640fe4ea41339c1982d4fb1bd54"),
+    ("stock-if-del-handoff.patch", "bf0869f2cd8395356b6bdce68de3e075812ccadc1bcaabc3082f4ac60257cf0b"),
+)
+GUARD_FILES = {"brcmfmac/" + n for n in
+               ("bcdc.c", "core.c", "fweh.c", "fwsignal.c")}
+FULL_FILES = GUARD_FILES | {"brcmfmac/" + n for n in
+               ("bcdc.h", "cfg80211.c", "fweh.h", "fwsignal.h", "p2p.c")}
+
+def prepare_stack(tree, source, files, full=False):
+    helper = runpy.run_path(str(ROOT / "scripts/verify-stock-local-guards.py"))
+    applied = helper["prepare_local_guards"](tree)
+    if full:
+        for name, digest in FULL_PATCHES:
+            data = (ROOT / "patches" / name).read_bytes()
+            if hashlib.sha256(data).hexdigest() != digest:
+                raise ValueError("patch mismatch: " + name)
+            for options in (["--check"], []):
+                subprocess.run(["git", "apply", *options, "--whitespace=error", "-"],
+                               input=data, cwd=tree, check=True)
+            applied[name] = digest
+        env = dict(os.environ, TMPDIR=str(tree.parent.resolve()))
+        for name in ("reorder-window", "reorder-ownership", "rx-interface-lifetime", "if-del-handoff"):
+            subprocess.run([sys.executable, "-E", str(ROOT / "scripts" / ("test-stock-" + name + ".py")),
+                            str(source.resolve())], env=env, check=True)
+    changed = {str(rel): sha(tree / rel) for rel, digest in files.items()
+               if sha(tree / rel) != digest}
+    expected = FULL_FILES if full else GUARD_FILES
+    if set(changed) != expected:
+        raise ValueError("unexpected source changes: " + str(sorted(set(changed) ^ expected)))
+    if any(p.is_symlink() for p in tree.rglob("*")) or (
+        {p.relative_to(tree) for p in tree.rglob("*") if p.is_file()} != set(files)
+    ):
+        raise ValueError("unexpected added or removed source files")
+    if full:
+        print("FULL_STACK_SOURCE=PASS (six pinned patches; host/text tests only)", flush=True)
+    return applied, changed
+
+def import_delta(orig, built):
+    return {"added": sorted(built.keys() - orig.keys()),
+            "removed": sorted(orig.keys() - built.keys()),
+            "crc_changed": sorted(k for k in orig.keys() & built.keys() if orig[k] != built[k])}
+
 def self_test():
     stock = {"x": (1, "brcmfmac", "EXPORT_SYMBOL_GPL", "BRCMFMAC"),
              "y": (2, "vmlinux", "EXPORT_SYMBOL", "")}
@@ -89,6 +134,7 @@ def self_test():
     assert compare_exports(stock, {"x": (1, "brcmfmac", "EXPORT_SYMBOL_GPL", "")}) == ["x"]
     assert compare_exports(stock, {"x": stock["x"], "z": stock["x"]}) == ["z"]
     assert imports("0x01 x\n0x02 y") == {"x": 1, "y": 2}
+    assert import_delta({"a": 1, "b": 2}, {"b": 3, "c": 4}) == {"added": ["c"], "removed": ["a"], "crc_changed": ["b"]}
     print("PASS: exact exports, missing exports, namespace mismatch, extra exports, imports")
     return 0
 
@@ -99,12 +145,15 @@ def main():
     ap.add_argument("--jobs", type=int, choices=(1, 2), default=1)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--source-only", action="store_true")
-    ap.add_argument("--local-guards", action="store_true",
+    modes = ap.add_mutually_exclusive_group()
+    modes.add_argument("--local-guards", action="store_true",
                     help="apply only the two pinned stock guard patches to the build copy")
+    modes.add_argument("--full-stack", action="store_true",
+                       help="compile all six stock safety patches; this is not a Nexmon functional port")
     args = ap.parse_args()
-    if args.local_guards and (args.source_only or args.self_test):
-        ap.error("--local-guards requires an exact-target compile")
-    label = "GUARDS" if args.local_guards else "STOCK"
+    if (args.local_guards or args.full_stack) and (args.source_only or args.self_test):
+        ap.error("patch modes require an exact-target compile")
+    label = "FULL_STACK" if args.full_stack else "GUARDS" if args.local_guards else "STOCK"
     if args.self_test:
         return self_test()
     if args.source is None:
@@ -162,19 +211,8 @@ def main():
                     raise ValueError("stock source changed during copy: " + str(rel))
             applied = {}
             changed = {}
-            if args.local_guards:
-                helper = runpy.run_path(str(ROOT / "scripts/verify-stock-local-guards.py"))
-                applied = helper["prepare_local_guards"](tree)
-                for rel, digest in files.items():
-                    actual = sha(tree / rel)
-                    if actual != digest:
-                        changed[str(rel)] = actual
-                expected = {"brcmfmac/bcdc.c", "brcmfmac/core.c",
-                            "brcmfmac/fweh.c", "brcmfmac/fwsignal.c"}
-                if set(changed) != expected:
-                    raise ValueError("unexpected guard source changes")
-                if {p.relative_to(tree) for p in tree.rglob("*") if p.is_file()} != set(files):
-                    raise ValueError("unexpected added or removed source files")
+            if args.local_guards or args.full_stack:
+                applied, changed = prepare_stack(tree, args.source, files, full=args.full_stack)
             # Exclude unrelated SoftMAC from this external build. Keep target
             # configuration for FullMAC, utilities and vendor modules.
             subprocess.run(["make", "-C", str(kdir), "M=" + str(tree),
@@ -183,14 +221,15 @@ def main():
             built = symvers(table)
             failures = ["export mismatch: " + name for name in compare_exports(stock, built)]
             report = {"target": TARGET,
-                      "mode": ("stock plus pinned local guards" if args.local_guards else "stock-only")
+                      "mode": ("stock plus full safety stack" if args.full_stack else
+                               "stock plus pinned local guards" if args.local_guards else "stock-only")
                               + " compile; installation blocked",
                       "source_manifest_sha256": sha(MANIFEST),
                       "kernel_symvers_sha256": stock_hash,
                       "kernel_config_sha256": config_hash, "modules": {},
                       "stock_exports": sum(v[1] in MODULES for v in stock.values()),
                       "built_exports": len(built), "failures": failures}
-            if args.local_guards:
+            if args.local_guards or args.full_stack:
                 report["patches"] = applied
                 report["changed_source_sha256"] = changed
             shutil.copyfile(table, output / "Module.symvers")
@@ -209,16 +248,22 @@ def main():
                 for sym in imps:
                     if sym in stock and stock[sym][3] and stock[sym][3] not in namespaces:
                         failures.append(f"{name}: missing namespace {stock[sym][3]}")
+                delta = None
                 if name in baseline:
                     orig = baseline[name][0]
-                    if imports(run("modprobe", "--show-modversions", str(orig))) != imps:
+                    delta = import_delta(imports(run("modprobe", "--show-modversions", str(orig))), imps)
+                    if any(delta.values()):
                         failures.append("import set differs from installed: " + name)
+                        if args.full_stack:
+                            print("IMPORT_DELTA", name, json.dumps(delta), flush=True)
                     if set(run("modinfo", "-F", "import_ns", str(orig)).split()) != namespaces:
                         failures.append("namespace set differs from installed: " + name)
                 dst = output / module.name
                 shutil.copyfile(module, dst)
                 report["modules"][name] = {"sha256": sha(dst), "imports": len(imps),
                     "vermagic": actual_magic, "stock_comparison": name in baseline}
+                if args.full_stack:
+                    report["modules"][name]["import_delta"] = delta
             for name, (path, digest) in baseline.items():
                 if sha(path) != digest or Path(run("modinfo", "-n", name)).resolve() != path:
                     failures.append("stock module changed: " + name)
@@ -232,7 +277,7 @@ def main():
             print(label + "_ABI=" + ("BLOCKED" if failures else "PASS"))
             return 1 if failures else 0
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-        print(("GUARDS" if args.local_guards else "STOCK_BASELINE") + "=BLOCKED:", exc, file=sys.stderr)
+        print(("STOCK_BASELINE" if label == "STOCK" else label) + "=BLOCKED:", exc, file=sys.stderr)
         return 2
     finally:
         print("INSTALL_GATE=BLOCKED")
