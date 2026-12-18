@@ -1,0 +1,300 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/rcupdate.h>
+ #include <linux/etherdevice.h>
+ #include <linux/module.h>
+ #include <linux/inetdevice.h>
+@@ -89,11 +90,31 @@
+ 	ifp = NULL;
+ 	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
+ 	if (bsscfgidx >= 0 && bsscfgidx < BRCMF_MAX_IFS)
+-		ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
++		ifp = smp_load_acquire(&drvr->iflist[bsscfgidx]);
+ 
+ 	return ifp;
+ }
+ 
++/* Interface writers still require their existing lifecycle serialization.
++ * Synchronous BCDC RX readers hold RCU from lookup to final skb use.
++ */
++static bool brcmf_rx_unpublish_if(struct brcmf_if *ifp)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	int bss = ifp->bsscfgidx, idx = ifp->ifidx;
++
++	if (bss < 0 || bss >= BRCMF_MAX_IFS ||
++	    READ_ONCE(drvr->iflist[bss]) != ifp)
++		return false;
++	if (idx >= 0 && idx < BRCMF_MAX_IFS &&
++	    READ_ONCE(drvr->if2bss[idx]) == bss)
++		WRITE_ONCE(drvr->if2bss[idx], BRCMF_BSSIDX_INVALID);
++	WRITE_ONCE(drvr->iflist[bss], NULL);
++	if (drvr->bus_if->proto_type == BRCMF_PROTO_BCDC)
++		synchronize_rcu();
++	return true;
++}
++
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
+ {
+ 	s32 err;
+@@ -517,24 +538,30 @@
+ 	struct brcmf_if *ifp;
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_pub *drvr = bus_if->drvr;
++	bool bcdc = bus_if->proto_type == BRCMF_PROTO_BCDC;
+ 
+ 	brcmf_dbg(DATA, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
++	if (bcdc)
++		rcu_read_lock();
+ 	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
+-		return;
++		goto out;
+ 
+ 	if (brcmf_proto_is_reorder_skb(skb)) {
+ 		brcmf_proto_rxreorder(ifp, skb);
+ 	} else {
+ 		/* Process special event packets */
+ 		if (handle_event) {
+-			gfp_t gfp = inirq ? GFP_ATOMIC : GFP_KERNEL;
++			gfp_t gfp = (inirq || bcdc) ? GFP_ATOMIC : GFP_KERNEL;
+ 
+-			brcmf_fweh_process_skb(ifp->drvr, skb,
++			brcmf_fweh_process_skb(drvr, skb,
+ 					       BCMILCP_SUBTYPE_VENDOR_LONG, gfp);
+ 		}
+ 		brcmf_netif_rx(ifp, skb);
+ 	}
++out:
++	if (bcdc)
++		rcu_read_unlock();
+ }
+ 
+ void brcmf_rx_event(struct device *dev, struct sk_buff *skb)
+@@ -542,14 +569,20 @@
+ 	struct brcmf_if *ifp;
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_pub *drvr = bus_if->drvr;
++	bool bcdc = bus_if->proto_type == BRCMF_PROTO_BCDC;
+ 
+ 	brcmf_dbg(EVENT, "Enter: %s: rxp=%p\n", dev_name(dev), skb);
+ 
++	if (bcdc)
++		rcu_read_lock();
+ 	if (brcmf_rx_hdrpull(drvr, skb, &ifp))
+-		return;
++		goto out;
+ 
+-	brcmf_fweh_process_skb(ifp->drvr, skb, 0, GFP_KERNEL);
++	brcmf_fweh_process_skb(drvr, skb, 0, bcdc ? GFP_ATOMIC : GFP_KERNEL);
+ 	brcmu_pkt_buf_free_skb(skb);
++out:
++	if (bcdc)
++		rcu_read_unlock();
+ }
+ 
+ void brcmf_txfinalize(struct brcmf_if *ifp, struct sk_buff *txp, bool success)
+@@ -694,14 +727,17 @@
+ 	return 0;
+ 
+ fail:
+-	drvr->iflist[ifp->bsscfgidx] = NULL;
++	/* Caller owns the published ifp until normal removal. */
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+ }
+ 
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
+-	brcmf_proto_bcdc_reorder_if(netdev_priv(ndev), false);
++	struct brcmf_if *ifp = netdev_priv(ndev);
++
++	brcmf_rx_unpublish_if(ifp);
++	brcmf_proto_bcdc_reorder_if(ifp, false);
+ 
+ 	if (ndev->reg_state == NETREG_REGISTERED) {
+ 		if (locked)
+@@ -862,7 +898,7 @@
+ 	return 0;
+ 
+ fail:
+-	ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
++	/* Caller owns the published ifp until normal removal. */
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+ }
+@@ -885,17 +921,13 @@
+ 	 * in case we missed the BRCMF_E_IF_DEL event.
+ 	 */
+ 	if (ifp) {
+-		if (ifidx) {
+-			bphy_err(drvr, "ERROR: netdev:%s already exists\n",
+-				 ifp->ndev->name);
+-			netif_stop_queue(ifp->ndev);
+-			brcmf_net_detach(ifp->ndev, false);
+-			drvr->iflist[bsscfgidx] = NULL;
+-		} else {
+-			brcmf_dbg(INFO, "netdev:%s ignore IF event\n",
+-				  ifp->ndev->name);
++		if (!ifidx || !bsscfgidx || !ifp->ndev) {
++			bphy_err(drvr, "duplicate primary/non-netdev interface ignored\n");
+ 			return ERR_PTR(-EINVAL);
+ 		}
++		brcmf_remove_interface(ifp, false);
++		if (READ_ONCE(drvr->iflist[bsscfgidx]))
++			return ERR_PTR(-EBUSY);
+ 	}
+ 
+ 	if (!drvr->settings->p2p_enable && is_p2pdev) {
+@@ -915,13 +947,9 @@
+ 		ndev->needs_free_netdev = true;
+ 		ifp = netdev_priv(ndev);
+ 		ifp->ndev = ndev;
+-		/* store mapping ifidx to bsscfgidx */
+-		if (drvr->if2bss[ifidx] == BRCMF_BSSIDX_INVALID)
+-			drvr->if2bss[ifidx] = bsscfgidx;
+ 	}
+ 
+ 	ifp->drvr = drvr;
+-	drvr->iflist[bsscfgidx] = ifp;
+ 	ifp->ifidx = ifidx;
+ 	ifp->bsscfgidx = bsscfgidx;
+ 
+@@ -931,33 +959,30 @@
+ 	if (mac_addr != NULL)
+ 		memcpy(ifp->mac_addr, mac_addr, ETH_ALEN);
+ 
++	/* Publish only after all lookup-visible fields are initialized. */
++	smp_store_release(&drvr->iflist[bsscfgidx], ifp);
++	if (ifp->ndev &&
++	    READ_ONCE(drvr->if2bss[ifidx]) == BRCMF_BSSIDX_INVALID)
++		WRITE_ONCE(drvr->if2bss[ifidx], bsscfgidx);
++
+ 	brcmf_dbg(TRACE, " ==== pid:%x, if:%s (%pM) created ===\n",
+ 		  current->pid, name, ifp->mac_addr);
+ 
+ 	return ifp;
+ }
+ 
+-static void brcmf_del_if(struct brcmf_pub *drvr, s32 bsscfgidx,
+-			 bool locked)
++static void brcmf_del_if(struct brcmf_if *ifp, bool locked)
+ {
+-	struct brcmf_if *ifp;
+-	int ifidx;
+-
+-	ifp = drvr->iflist[bsscfgidx];
+-	if (!ifp) {
+-		bphy_err(drvr, "Null interface, bsscfgidx=%d\n", bsscfgidx);
+-		return;
+-	}
+-	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", bsscfgidx,
+-		  ifp->ifidx);
+-	ifidx = ifp->ifidx;
++	int bsscfgidx = ifp->bsscfgidx;
+ 
+ 	if (ifp->ndev) {
+ 		if (bsscfgidx == 0) {
+ 			if (ifp->ndev->netdev_ops == &brcmf_netdev_ops_pri) {
+-				rtnl_lock();
++				if (!locked)
++					rtnl_lock();
+ 				brcmf_netdev_stop(ifp->ndev);
+-				rtnl_unlock();
++				if (!locked)
++					rtnl_unlock();
+ 			}
+ 		} else {
+ 			netif_stop_queue(ifp->ndev);
+@@ -976,13 +1001,10 @@
+ 		 * serious troublesome side effects. The p2p module will clean
+ 		 * up the ifp if needed.
+ 		 */
++		brcmf_rx_unpublish_if(ifp);
+ 		brcmf_p2p_ifp_removed(ifp, locked);
+ 		kfree(ifp);
+ 	}
+-
+-	drvr->iflist[bsscfgidx] = NULL;
+-	if (drvr->if2bss[ifidx] == bsscfgidx)
+-		drvr->if2bss[ifidx] = BRCMF_BSSIDX_INVALID;
+ }
+ 
+ void brcmf_remove_interface(struct brcmf_if *ifp, bool locked)
+@@ -992,7 +1014,7 @@
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", ifp->bsscfgidx,
+ 		  ifp->ifidx);
+ 	brcmf_proto_del_if(ifp->drvr, ifp);
+-	brcmf_del_if(ifp->drvr, ifp->bsscfgidx, locked);
++	brcmf_del_if(ifp, locked);
+ }
+ 
+ static int brcmf_psm_watchdog_notify(struct brcmf_if *ifp,
+@@ -1334,15 +1356,13 @@
+ 
+ fail:
+ 	bphy_err(drvr, "failed: %d\n", ret);
++	if (p2p_ifp)
++		brcmf_remove_interface(p2p_ifp, false);
++	brcmf_remove_interface(ifp, false);
+ 	if (drvr->config) {
+ 		brcmf_cfg80211_detach(drvr->config);
+ 		drvr->config = NULL;
+ 	}
+-	brcmf_net_detach(ifp->ndev, false);
+-	if (p2p_ifp)
+-		brcmf_net_detach(p2p_ifp->ndev, false);
+-	drvr->iflist[0] = NULL;
+-	drvr->iflist[1] = NULL;
+ 	if (drvr->settings->ignore_probe_fail)
+ 		ret = 0;
+ 
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -873,8 +873,9 @@
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		free_netdev(ifp->ndev);
+-		goto fail;
++		/* The published interface owns vif; remove it exactly once. */
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
+ 	}
+ 
+ 	return &ifp->vif->wdev;
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2333,8 +2333,9 @@
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		free_netdev(ifp->ndev);
+-		goto fail;
++		/* The published interface owns vif; remove it exactly once. */
++		brcmf_remove_interface(ifp, true);
++		return ERR_PTR(err);
+ 	}
+ 
+ 	cfg->p2p.bss_idx[connidx].vif = vif;
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -177,9 +177,12 @@
+ 			return;
+ 		if (!is_p2pdev)
+ 			brcmf_proto_add_if(drvr, ifp);
+-		if (!READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF]))
+-			if (brcmf_net_attach(ifp, false) < 0)
++		if (!READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF])) {
++			if (brcmf_net_attach(ifp, false) < 0) {
++				brcmf_remove_interface(ifp, false);
+ 				return;
++			}
++		}
+ 	}
+ 
+ 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
