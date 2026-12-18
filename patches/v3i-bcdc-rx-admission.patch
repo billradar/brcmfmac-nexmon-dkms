@@ -1,0 +1,184 @@
+diff -ruN base/patches/driver/brcmfmac_6.18.y-nexmon/bcdc.c edit/patches/driver/brcmfmac_6.18.y-nexmon/bcdc.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/bcdc.c	2026-12-17 12:22:30.000000000 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/bcdc.c	2026-12-18 17:29:48.362317468 +0800
+@@ -294,7 +294,11 @@
+ 	trace_brcmf_bcdchdr(pktbuf->data);
+ 	h = (struct brcmf_proto_bcdc_header *)(pktbuf->data);
+ 
+-	tmp_if = brcmf_get_ifp(drvr, BCDC_GET_IF_IDX(h));
++	/* Only core RX (do_fws) holds the admission RCU section. */
++	if (do_fws)
++		tmp_if = brcmf_rx_get_ifp(drvr, BCDC_GET_IF_IDX(h));
++	else
++		tmp_if = brcmf_get_ifp(drvr, BCDC_GET_IF_IDX(h));
+ 	if (!tmp_if) {
+ 		brcmf_dbg(INFO, "no matching ifp found\n");
+ 		return -EBADE;
+diff -ruN base/patches/driver/brcmfmac_6.18.y-nexmon/core.c edit/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 14:47:15.498142906 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c	2026-12-18 17:29:48.363947625 +0800
+@@ -197,6 +197,44 @@
+ 	return ifp;
+ }
+ 
++/* Caller holds RCU from header parsing through reference acquisition. */
++struct brcmf_if *brcmf_rx_get_ifp(struct brcmf_pub *drvr, int ifidx)
++{
++	struct brcmf_if *ifp;
++	s32 bsscfgidx;
++
++	if (ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
++		return NULL;
++	bsscfgidx = READ_ONCE(drvr->if2bss[ifidx]);
++	if (bsscfgidx < 0 || bsscfgidx >= BRCMF_MAX_IFS)
++		return NULL;
++	ifp = rcu_dereference(drvr->rx_iflist[bsscfgidx]);
++	if (!ifp || ifp->ifidx != ifidx)
++		return NULL;
++	return ifp;
++}
++
++/*
++ * Close BCDC RX admission before tearing down protocol or interface state.
++ * The RCU wait covers header processing and users acquired before unpublish;
++ * the second wait covers synchronous RX dispatch, including GFP_KERNEL.
++ * No RX user waits for a firmware event handler to finish.
++ *
++ * Like the existing interface teardown, this requires serialized writers
++ * and process context. It does not drain asynchronous event or TX users.
++ */
++static void brcmf_rx_quiesce(struct brcmf_if *ifp)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++
++	if (rcu_access_pointer(drvr->rx_iflist[ifp->bsscfgidx]) == ifp)
++		rcu_assign_pointer(drvr->rx_iflist[ifp->bsscfgidx], NULL);
++	synchronize_rcu();
++	wait_event(ifp->rx_wait, !atomic_read(&ifp->rx_users));
++	/* A final user may still be completing wake_up on this object's queue. */
++	synchronize_rcu();
++}
++
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable)
+ {
+ 	s32 err;
+@@ -632,6 +670,8 @@
+ 		rcu_read_unlock();
+ 		return;
+ 	}
++	/* Carry the ordinary RX lifetime across sleepable event allocation. */
++	atomic_inc(&ifp->rx_users);
+ 	rcu_read_unlock();
+ 
+ 	skb->protocol = eth_type_trans(skb, ifp->ndev);
+@@ -648,6 +688,11 @@
+ 		}
+ 		brcmf_netif_rx(ifp, skb);
+ 	}
++	/* Wake while RCU still protects wait queue storage from quiesce/free. */
++	rcu_read_lock();
++	if (atomic_dec_and_test(&ifp->rx_users))
++		wake_up(&ifp->rx_wait);
++	rcu_read_unlock();
+ }
+ 
+ void brcmf_rx_event(struct device *dev, struct sk_buff *skb)
+@@ -767,6 +812,8 @@
+ 	.ndo_set_rx_mode = brcmf_netdev_set_multicast_list
+ };
+ 
++static void brcmf_rxreorder_stop_if(struct brcmf_if *ifp);
++
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+@@ -809,6 +856,8 @@
+ 	return 0;
+ 
+ fail:
++	brcmf_rx_quiesce(ifp);
++	brcmf_rxreorder_stop_if(ifp);
+ 	drvr->iflist[ifp->bsscfgidx] = NULL;
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+@@ -867,6 +916,7 @@
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 
++	brcmf_rx_quiesce(ifp);
+ 	brcmf_rxreorder_stop_if(ifp);
+ 
+ 	/*
+@@ -1090,6 +1140,8 @@
+ 	return 0;
+ 
+ fail:
++	brcmf_rx_quiesce(ifp);
++	brcmf_rxreorder_stop_if(ifp);
+ 	ifp->drvr->iflist[ifp->bsscfgidx] = NULL;
+ 	ndev->netdev_ops = NULL;
+ 	return -EBADE;
+@@ -1149,6 +1201,8 @@
+ 	ifp->ifidx = ifidx;
+ 	ifp->bsscfgidx = bsscfgidx;
+ 
++	atomic_set(&ifp->rx_users, 0);
++	init_waitqueue_head(&ifp->rx_wait);
+ 	init_waitqueue_head(&ifp->pend_8021x_wait);
+ 	spin_lock_init(&ifp->netif_stop_lock);
+ 
+@@ -1157,6 +1211,7 @@
+ 
+ 	/* Publish the initialized core object before exposing its mapping. */
+ 	smp_store_release(&drvr->iflist[bsscfgidx], ifp);
++	rcu_assign_pointer(drvr->rx_iflist[bsscfgidx], ifp);
+ 	if (ifp->ndev && READ_ONCE(drvr->if2bss[ifidx]) == BRCMF_BSSIDX_INVALID)
+ 		WRITE_ONCE(drvr->if2bss[ifidx], bsscfgidx);
+ 
+@@ -1227,6 +1282,7 @@
+ 		return;
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", ifp->bsscfgidx,
+ 		  ifp->ifidx);
++	brcmf_rx_quiesce(ifp);
+ 	brcmf_rxreorder_stop_if(ifp);
+ 	brcmf_proto_del_if(ifp->drvr, ifp);
+ 	brcmf_del_if(ifp->drvr, ifp->bsscfgidx, locked);
+@@ -1547,6 +1603,9 @@
+ 	bphy_err(drvr, "failed: %d\n", ret);
+ 	/* No event handler may use the interfaces after this cleanup. */
+ 	brcmf_fweh_stop(drvr);
++	brcmf_rx_quiesce(ifp);
++	if (p2p_ifp)
++		brcmf_rx_quiesce(p2p_ifp);
+ 	if (drvr->config) {
+ 		brcmf_cfg80211_detach(drvr->config);
+ 		drvr->config = NULL;
+diff -ruN base/patches/driver/brcmfmac_6.18.y-nexmon/core.h edit/patches/driver/brcmfmac_6.18.y-nexmon/core.h
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.h	2026-12-18 14:47:15.494296237 +0800
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.h	2026-12-18 17:29:48.361587538 +0800
+@@ -128,6 +128,8 @@
+ 	struct mac_address addresses[BRCMF_MAX_IFS];
+ 
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
++	/* BCDC RX admission; separate from protocol/control lookup. */
++	struct brcmf_if __rcu *rx_iflist[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+ 	struct brcmf_if __rcu *mon_if;
+ 
+@@ -215,6 +217,8 @@
+ 	u8 ipv6addr_idx;
+ 	bool fwil_fwerr;
+ 	bool reorder_stopped;
++	atomic_t rx_users;
++	wait_queue_head_t rx_wait;
+ };
+ 
+ int brcmf_netdev_wait_pend8021x(struct brcmf_if *ifp);
+@@ -222,6 +226,7 @@
+ /* Return pointer to interface name */
+ char *brcmf_ifname(struct brcmf_if *ifp);
+ struct brcmf_if *brcmf_get_ifp(struct brcmf_pub *drvr, int ifidx);
++struct brcmf_if *brcmf_rx_get_ifp(struct brcmf_pub *drvr, int ifidx);
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable);
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked);
+ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
