@@ -1,0 +1,192 @@
+--- a/brcmfmac/fwsignal.c
++++ b/brcmfmac/fwsignal.c
+@@ -1640,28 +1640,48 @@
+ 	return 0;
+ }
+ 
++/* Keep the shared u8 field unchanged. 255 represents 255 or 256
++ * occupied slots; the slot array remains the authoritative state.
++ */
+ static void brcmf_rxreorder_get_skb_list(struct brcmf_ampdu_rx_reorder *rfi,
+ 					 u8 start, u8 end,
+ 					 struct sk_buff_head *skb_list)
+ {
+-	/* initialize return list */
++	unsigned int idx = start, i, pending = 0;
++
+ 	__skb_queue_head_init(skb_list);
++	do {
++		if (rfi->pktslots[idx]) {
++			__skb_queue_tail(skb_list, rfi->pktslots[idx]);
++			rfi->pktslots[idx] = NULL;
++		}
++		if (++idx > rfi->max_idx)
++			idx = 0;
++	} while (idx != end);
++
++	for (i = 0; i <= rfi->max_idx; i++)
++		pending += !!rfi->pktslots[i];
++	rfi->pend_pkts = pending > 255 ? 255 : pending;
++}
+ 
+-	if (rfi->pend_pkts == 0) {
+-		brcmf_dbg(INFO, "no packets in reorder queue\n");
+-		return;
+-	}
++static void brcmf_rxreorder_store(struct brcmf_ampdu_rx_reorder *rfi,
++				  u8 idx, struct sk_buff *pkt)
++{
++	if (rfi->pktslots[idx])
++		brcmu_pkt_buf_free_skb(rfi->pktslots[idx]);
++	else if (rfi->pend_pkts < 255)
++		rfi->pend_pkts++;
++	rfi->pktslots[idx] = pkt;
++}
+ 
+-	do {
+-		if (rfi->pktslots[start]) {
+-			__skb_queue_tail(skb_list, rfi->pktslots[start]);
+-			rfi->pktslots[start] = NULL;
+-		}
+-		start++;
+-		if (start > rfi->max_idx)
+-			start = 0;
+-	} while (start != end);
+-	rfi->pend_pkts -= skb_queue_len(skb_list);
++static struct brcmf_ampdu_rx_reorder *brcmf_rxreorder_alloc(u8 max_idx)
++{
++	struct brcmf_ampdu_rx_reorder *rfi;
++
++	rfi = kzalloc(struct_size(rfi, pktslots, max_idx + 1), GFP_ATOMIC);
++	if (rfi)
++		rfi->max_idx = max_idx;
++	return rfi;
+ }
+ 
+ void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
+@@ -1705,38 +1725,50 @@
+ 		ifp->drvr->reorder_flows[flow_id] = NULL;
+ 		goto netif_rx;
+ 	}
+-	/* from here on we need a flow reorder instance */
+-	if (rfi == NULL) {
+-		max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+-
+-		/* allocate space for flow reorder info */
+-		brcmf_dbg(INFO, "flow-%d: start, maxidx %d\n",
+-			  flow_id, max_idx);
+-		rfi = kzalloc(struct_size(rfi, pktslots, max_idx + 1),
+-			      GFP_ATOMIC);
+-		if (rfi == NULL) {
++	/* Validate only indices consumed by this event, against the
++	 * allocation that will own the packet. Delete was handled above.
++	 */
++	max_idx = (!rfi || (flags & BRCMF_RXREORDER_NEW_HOLE)) ?
++		reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET] : rfi->max_idx;
++	cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
++	exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
++	if (exp_idx > max_idx ||
++	    ((flags & (BRCMF_RXREORDER_NEW_HOLE |
++		       BRCMF_RXREORDER_CURIDX_VALID)) && cur_idx > max_idx)) {
++		brcmu_pkt_buf_free_skb(pkt);
++		return;
++	}
++
++	if (!rfi) {
++		rfi = brcmf_rxreorder_alloc(max_idx);
++		if (!rfi) {
+ 			bphy_err(drvr, "failed to alloc buffer\n");
+ 			brcmf_netif_rx(ifp, pkt);
+ 			return;
+ 		}
+-
+-		ifp->drvr->reorder_flows[flow_id] = rfi;
+-		rfi->max_idx = max_idx;
++		drvr->reorder_flows[flow_id] = rfi;
+ 	}
+-	if (flags & BRCMF_RXREORDER_NEW_HOLE)  {
+-		if (rfi->pend_pkts) {
+-			brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
+-						     rfi->exp_idx,
+-						     &reorder_list);
+-			WARN_ON(rfi->pend_pkts);
+-		} else {
+-			__skb_queue_head_init(&reorder_list);
++	if (flags & BRCMF_RXREORDER_NEW_HOLE) {
++		struct brcmf_ampdu_rx_reorder *new_rfi = NULL;
++
++		/* Allocate before disturbing the old window on failure. */
++		if (max_idx != rfi->max_idx) {
++			new_rfi = brcmf_rxreorder_alloc(max_idx);
++			if (!new_rfi) {
++				brcmf_netif_rx(ifp, pkt);
++				return;
++			}
+ 		}
+-		rfi->cur_idx = reorder_data[BRCMF_RXREORDER_CURIDX_OFFSET];
+-		rfi->exp_idx = reorder_data[BRCMF_RXREORDER_EXPIDX_OFFSET];
+-		rfi->max_idx = reorder_data[BRCMF_RXREORDER_MAXIDX_OFFSET];
+-		rfi->pktslots[rfi->cur_idx] = pkt;
+-		rfi->pend_pkts++;
++		brcmf_rxreorder_get_skb_list(rfi, rfi->exp_idx,
++					     rfi->exp_idx, &reorder_list);
++		if (new_rfi) {
++			drvr->reorder_flows[flow_id] = new_rfi;
++			kfree(rfi);
++			rfi = new_rfi;
++		}
++		rfi->cur_idx = cur_idx;
++		rfi->exp_idx = exp_idx;
++		brcmf_rxreorder_store(rfi, cur_idx, pkt);
+ 		brcmf_dbg(DATA, "flow-%d: new hole %d (%d), pending %d\n",
+ 			  flow_id, rfi->cur_idx, rfi->exp_idx, rfi->pend_pkts);
+ 	} else if (flags & BRCMF_RXREORDER_CURIDX_VALID) {
+@@ -1746,13 +1778,7 @@
+ 		if ((exp_idx == rfi->exp_idx) && (cur_idx != rfi->exp_idx)) {
+ 			/* still in the current hole */
+ 			/* enqueue the current on the buffer chain */
+-			if (rfi->pktslots[cur_idx] != NULL) {
+-				brcmf_dbg(INFO, "HOLE: ERROR buffer pending..free it\n");
+-				brcmu_pkt_buf_free_skb(rfi->pktslots[cur_idx]);
+-				rfi->pktslots[cur_idx] = NULL;
+-			}
+-			rfi->pktslots[cur_idx] = pkt;
+-			rfi->pend_pkts++;
++			brcmf_rxreorder_store(rfi, cur_idx, pkt);
+ 			rfi->cur_idx = cur_idx;
+ 			brcmf_dbg(DATA, "flow-%d: store pkt %d (%d), pending %d\n",
+ 				  flow_id, cur_idx, exp_idx, rfi->pend_pkts);
+@@ -1763,13 +1789,7 @@
+ 			return;
+ 		}
+ 		if (rfi->exp_idx == cur_idx) {
+-			if (rfi->pktslots[cur_idx] != NULL) {
+-				brcmf_dbg(INFO, "error buffer pending..free it\n");
+-				brcmu_pkt_buf_free_skb(rfi->pktslots[cur_idx]);
+-				rfi->pktslots[cur_idx] = NULL;
+-			}
+-			rfi->pktslots[cur_idx] = pkt;
+-			rfi->pend_pkts++;
++			brcmf_rxreorder_store(rfi, cur_idx, pkt);
+ 
+ 			/* got the expected one. flush from current to expected
+ 			 * and update expected
+@@ -1803,8 +1823,7 @@
+ 			if (exp_idx == ((cur_idx + 1) % (rfi->max_idx + 1))) {
+ 				__skb_queue_tail(&reorder_list, pkt);
+ 			} else {
+-				rfi->pktslots[cur_idx] = pkt;
+-				rfi->pend_pkts++;
++				brcmf_rxreorder_store(rfi, cur_idx, pkt);
+ 			}
+ 			rfi->exp_idx = exp_idx;
+ 			rfi->cur_idx = cur_idx;
+@@ -1878,6 +1897,8 @@
+ 			data_len -= 1;
+ 			continue;
+ 		}
++		if (data_len < 2)
++			break;
+ 		len = signal_data[1];
+ 		data = signal_data + 2;
+ 
