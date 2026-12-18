@@ -1,0 +1,193 @@
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.h
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.h
+@@ -59,6 +59,7 @@
+  * struct brcmf_ampdu_rx_reorder - AMPDU receive reorder info
+  *
+  * @pktslots: dynamic allocated array for ordering AMPDU packets.
++ * @owner: interface owning the flow, protected by reorder_lock.
+  * @flow_id: AMPDU flow identifier.
+  * @cur_idx: last AMPDU index from firmware.
+  * @exp_idx: expected next AMPDU index.
+@@ -67,6 +68,7 @@
+  */
+ struct brcmf_ampdu_rx_reorder {
+ 	struct sk_buff **pktslots;
++	struct brcmf_if *owner;
+ 	u8 flow_id;
+ 	u8 cur_idx;
+ 	u8 exp_idx;
+@@ -134,6 +136,8 @@
+ 
+ 	struct brcmf_fweh_info fweh;
+ 
++	spinlock_t reorder_lock;
++	bool reorder_closed;
+ 	struct brcmf_ampdu_rx_reorder
+ 		*reorder_flows[BRCMF_AMPDU_RX_REORDER_MAXFLOWS];
+ 
+@@ -191,6 +195,7 @@
+  * @pend_8021x_cnt: tracks outstanding number of 802.1x frames.
+  * @pend_8021x_wait: used for signalling change in count.
+  * @fwil_fwerr: flag indicating fwil layer should return firmware error codes.
++ * @reorder_stopped: reject new reorder packets, protected by reorder_lock.
+  */
+ struct brcmf_if {
+ 	struct brcmf_pub *drvr;
+@@ -209,6 +214,7 @@
+ 	struct in6_addr ipv6_addr_tbl[NDOL_MAX_ENTRIES];
+ 	u8 ipv6addr_idx;
+ 	bool fwil_fwerr;
++	bool reorder_stopped;
+ };
+ 
+ int brcmf_netdev_wait_pend8021x(struct brcmf_if *ifp);
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/core.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/core.c
+@@ -814,11 +814,61 @@
+ 	return -EBADE;
+ }
+ 
++/* Queueing for owner (or all owners) must already be stopped. */
++static void brcmf_rxreorder_purge(struct brcmf_pub *drvr,
++				 struct brcmf_if *owner)
++{
++	struct brcmf_ampdu_rx_reorder *rfi;
++	unsigned int flow, slot;
++	unsigned long flags;
++
++	for (flow = 0; flow < ARRAY_SIZE(drvr->reorder_flows); flow++) {
++		spin_lock_irqsave(&drvr->reorder_lock, flags);
++		rfi = drvr->reorder_flows[flow];
++		if (!rfi || (owner && rfi->owner != owner)) {
++			spin_unlock_irqrestore(&drvr->reorder_lock, flags);
++			continue;
++		}
++
++		drvr->reorder_flows[flow] = NULL;
++		spin_unlock_irqrestore(&drvr->reorder_lock, flags);
++
++		/* Once detached, no receiver can access this flow. */
++		for (slot = 0; slot <= rfi->max_idx; slot++)
++			if (rfi->pktslots[slot])
++				brcmu_pkt_buf_free_skb(rfi->pktslots[slot]);
++		kfree(rfi);
++	}
++}
++
++static void brcmf_rxreorder_stop_if(struct brcmf_if *ifp)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	unsigned long flags;
++
++	spin_lock_irqsave(&drvr->reorder_lock, flags);
++	ifp->reorder_stopped = true;
++	spin_unlock_irqrestore(&drvr->reorder_lock, flags);
++	brcmf_rxreorder_purge(drvr, ifp);
++}
++
++static void brcmf_rxreorder_stop_all(struct brcmf_pub *drvr)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&drvr->reorder_lock, flags);
++	drvr->reorder_closed = true;
++	spin_unlock_irqrestore(&drvr->reorder_lock, flags);
++	brcmf_rxreorder_purge(drvr, NULL);
++}
++
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 
++	brcmf_rxreorder_stop_if(ifp);
++
+ 	/*
+ 	 * Monitor RX can resolve this interface through the BCDC ifidx tables
+ 	 * before mon_if is published (for example, if netdev registration
+@@ -1177,6 +1227,7 @@
+ 		return;
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", ifp->bsscfgidx,
+ 		  ifp->ifidx);
++	brcmf_rxreorder_stop_if(ifp);
+ 	brcmf_proto_del_if(ifp->drvr, ifp);
+ 	brcmf_del_if(ifp->drvr, ifp->bsscfgidx, locked);
+ }
+@@ -1532,6 +1583,7 @@
+ 	set_wiphy_dev(wiphy, dev);
+ 	drvr = wiphy_priv(wiphy);
+ 	drvr->wiphy = wiphy;
++	spin_lock_init(&drvr->reorder_lock);
+ 	drvr->ops = ops;
+ 	drvr->bus_if = dev_get_drvdata(dev);
+ 	drvr->bus_if->drvr = drvr;
+@@ -1650,6 +1702,7 @@
+ 
+ 	/* Drain firmware event handlers before destroying any interface. */
+ 	brcmf_fweh_stop(drvr);
++	brcmf_rxreorder_stop_all(drvr);
+ 
+ 	/* Clear the global pointer before removing interfaces so
+ 	 * nexmon_nl_ioctl_handler() cannot dereference freed memory during
+--- a/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c
++++ b/patches/driver/brcmfmac_6.18.y-nexmon/fwsignal.c
+@@ -1703,7 +1703,8 @@
+ 	return rfi;
+ }
+ 
+-void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
++static void brcmf_fws_rxreorder_locked(struct brcmf_if *ifp,
++				      struct sk_buff *pkt)
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 	u8 *reorder_data;
+@@ -1725,6 +1726,10 @@
+ 	}
+ 
+ 	rfi = ifp->drvr->reorder_flows[flow_id];
++	if (rfi && rfi->owner != ifp) {
++		brcmu_pkt_buf_free_skb(pkt);
++		return;
++	}
+ 	if (flags & BRCMF_RXREORDER_DEL_FLOW) {
+ 		brcmf_dbg(INFO, "flow-%d: delete\n",
+ 			  flow_id);
+@@ -1760,6 +1765,7 @@
+ 			brcmf_netif_rx(ifp, pkt);
+ 			return;
+ 		}
++		rfi->owner = ifp;
+ 		drvr->reorder_flows[flow_id] = rfi;
+ 	}
+ 	if (flags & BRCMF_RXREORDER_NEW_HOLE) {
+@@ -1779,6 +1785,7 @@
+ 		if (new_rfi) {
+ 			kfree(rfi);
+ 			rfi = new_rfi;
++			rfi->owner = ifp;
+ 			drvr->reorder_flows[flow_id] = rfi;
+ 		}
+ 		rfi->cur_idx = cur_idx;
+@@ -1867,6 +1874,22 @@
+ 	}
+ }
+ 
++/* Protect flow storage, ownership and delivery against reorder teardown.
++ * The caller must separately ensure that ifp itself is alive.
++ */
++void brcmf_fws_rxreorder(struct brcmf_if *ifp, struct sk_buff *pkt)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	unsigned long flags;
++
++	spin_lock_irqsave(&drvr->reorder_lock, flags);
++	if (drvr->reorder_closed || ifp->reorder_stopped)
++		brcmu_pkt_buf_free_skb(pkt);
++	else
++		brcmf_fws_rxreorder_locked(ifp, pkt);
++	spin_unlock_irqrestore(&drvr->reorder_lock, flags);
++}
++
+ void brcmf_fws_hdrpull(struct brcmf_if *ifp, s16 siglen, struct sk_buff *skb)
+ {
+ 	struct brcmf_skb_reorder_data *rd;
