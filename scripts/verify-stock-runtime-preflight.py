@@ -24,7 +24,9 @@ REQUIRED = {"brcmutil", "brcmfmac", "brcmfmac_cyw"}
 sha, run = base["sha"], base["run"]
 REPORT_SHA = "141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf"
 GUARD_REPORT_SHA = "c869fae08ec45cbb07f22b2194fff52ff4b319d51edf9582666a37d337768156"
+REBUILT_STOCK_REPORT_SHA = "968405a19278f8b00afef23074908e51b1ef14846833530874dc0028cdfff6ab"
 REVIEWED_REPORTS = {
+    REBUILT_STOCK_REPORT_SHA: ("rebuilt-stock", "stock-only compile; installation blocked", []),
     REPORT_SHA: ("full", "stock plus full safety stack compile; installation blocked",
                  ["import set differs from installed: brcmfmac"]),
     GUARD_REPORT_SHA: ("guards", "stock plus pinned local guards compile; installation blocked", []),
@@ -207,10 +209,14 @@ def check_stock(state):
         require(m["loaded"] and m["installed_srcversion"] and
                 m["loaded_srcversion"] == m["installed_srcversion"],
                 "loaded stock identity unresolved: " + name)
-    require(state["modules"]["brcmfmac"]["candidate_srcversion"] and
-            state["modules"]["brcmfmac"]["candidate_srcversion"] !=
-            state["modules"]["brcmfmac"]["installed_srcversion"],
-            "candidate cannot be distinguished by srcversion")
+    core = state["modules"]["brcmfmac"]
+    require(core["candidate_srcversion"], "candidate srcversion absent")
+    if state.get("report_sha256") != REBUILT_STOCK_REPORT_SHA:
+        require(core["candidate_srcversion"] != core["installed_srcversion"],
+                "candidate cannot be distinguished by srcversion")
+    # The exact reviewed unpatched rebuild can legitimately have stock's same
+    # srcversion. Its explicit digest-verified insmod is observed by the trial
+    # runner, not independently distinguished by srcversion.
 
 
 def main():
