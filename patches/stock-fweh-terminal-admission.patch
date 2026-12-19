@@ -1,0 +1,69 @@
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -89,9 +89,15 @@
+ 	ulong flags;
+ 
+ 	spin_lock_irqsave(&fweh->evt_q_lock, flags);
++	if (fweh->closing) {
++		spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++		kfree(event);
++		return;
++	}
+ 	list_add_tail(&event->q, &fweh->event_q);
+-	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++	/* Publication and scheduling must be inside the admission lock. */
+ 	schedule_work(&fweh->event_work);
++	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
+ }
+ 
+ static int brcmf_fweh_call_event_handler(struct brcmf_pub *drvr,
+@@ -371,6 +377,7 @@
+ 
+ 	INIT_WORK(&fweh->event_work, brcmf_fweh_event_worker);
+ 	spin_lock_init(&fweh->evt_q_lock);
++	fweh->closing = false;
+ 	INIT_LIST_HEAD(&fweh->event_q);
+ 	return 0;
+ }
+@@ -384,12 +391,20 @@
+ {
+ 	struct brcmf_fweh_info *fweh = drvr->fweh;
+ 	struct brcmf_fweh_queue_item *event;
++	unsigned long flags;
+ 
+ 	if (!fweh)
+ 		return;
+ 
+-	/* cancel the worker if initialized */
++	/* Close queue admission before cancelling the initialized worker.
++	 * Do not move this before interface removal: armed IF_DEL waiters
++	 * still need their completion path. Bus producer lifetime remains
++	 * the caller's responsibility.
++	 */
+ 	if (fweh->event_work.func) {
++		spin_lock_irqsave(&fweh->evt_q_lock, flags);
++		fweh->closing = true;
++		spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
+ 		cancel_work_sync(&fweh->event_work);
+ 		/* Bus producers must already have stopped. A cancelled
+ 		 * pending worker may leave queued allocations behind.
+--- a/brcmfmac/fweh.h
++++ b/brcmfmac/fweh.h
+@@ -349,7 +349,8 @@
+  *
+  * @p2pdev_setup_ongoing: P2P device creation in progress.
+  * @event_work: event worker.
+- * @evt_q_lock: lock for event queue protection.
++ * @evt_q_lock: lock for event queue protection and admission.
++ * @closing: terminal event queue admission closed under evt_q_lock.
+  * @event_q: event queue.
+  * @event_mask_len: length of @event_mask used to enable firmware events.
+  * @event_mask: byte array used in 'event_msgs' iovar command.
+@@ -367,6 +368,7 @@
+ 	bool p2pdev_setup_ongoing;
+ 	struct work_struct event_work;
+ 	spinlock_t evt_q_lock;
++	bool closing;
+ 	struct list_head event_q;
+ 	uint event_mask_len;
+ 	u8 *event_mask;
