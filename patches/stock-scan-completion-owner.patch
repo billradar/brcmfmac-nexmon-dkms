@@ -1,0 +1,77 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -1197,8 +1197,9 @@
+ 
+ 	/* clear scan request, because the FW abort can cause a second call */
+ 	/* to this functon and might cause a double cfg80211_scan_done      */
+-	scan_request = cfg->scan_request;
+-	cfg->scan_request = NULL;
++	if (READ_ONCE(cfg->scan_closing))
++		return -ESHUTDOWN;
++	scan_request = xchg(&cfg->scan_request, NULL);
+ 
+ 	timer_delete_sync(&cfg->escan_timeout);
+ 
+@@ -3706,6 +3707,9 @@
+ 	struct brcmf_scan_results *list;
+ 	u32 i;
+ 	bool aborted;
++
++	if (!cfg || READ_ONCE(cfg->scan_closing))
++		return -ESHUTDOWN;
+ 
+ 	status = e->status;
+ 
+@@ -7227,18 +7231,35 @@
+ /* Terminal only; cfg and its interfaces must still be alive. */
+ void brcmf_scan_quiesce(struct brcmf_cfg80211_info *cfg)
+ {
++	struct cfg80211_scan_request *request;
++	struct cfg80211_scan_info info = { .aborted = true };
++
+ 	if (!cfg)
+ 		return;
++	/* Serialize admission against cfg80211 scan callbacks. Do not
++	 * hold wiphy mutex while draining the timeout worker.
++	 */
++	wiphy_lock(cfg->wiphy);
+ 	WRITE_ONCE(cfg->scan_closing, true);
++	wiphy_unlock(cfg->wiphy);
+ 	timer_shutdown_sync(&cfg->escan_timeout);
+ 	cancel_work_sync(&cfg->escan_timeout_work);
++
++	wiphy_lock(cfg->wiphy);
++	request = xchg(&cfg->scan_request, NULL);
++	cfg->int_escan_map = 0;
++	cfg->escan_info.escan_state = WL_ESCAN_STATE_IDLE;
++	clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
++	clear_bit(BRCMF_SCAN_STATUS_ABORT, &cfg->scan_status);
++	if (request)
++		cfg80211_scan_done(request, &info);
++	wiphy_unlock(cfg->wiphy);
+ }
+ 
+ static void wl_deinit_priv(struct brcmf_cfg80211_info *cfg)
+ {
+ 	cfg->dongle_up = false;	/* dongle down */
+ 	brcmf_scan_quiesce(cfg);
+-	brcmf_abort_scanning(cfg);
+ 	/* Keep PNO state through scan cleanup and wiphy unregister.
+ 	 * Earlier attach failures may not have allocated it.
+ 	 */
+@@ -8891,6 +8912,7 @@
+ wiphy_unreg_out:
+ 	brcmf_reg_close(drvr);
+ 	brcmf_btcoex_quiesce(cfg);
++	brcmf_scan_quiesce(cfg);
+ 	wiphy_unregister(cfg->wiphy);
+ 	brcmf_btcoex_detach(cfg);
+ priv_out:
+@@ -8914,6 +8936,7 @@
+ 
+ 	brcmf_reg_close(cfg->pub);
+ 	brcmf_btcoex_quiesce(cfg);
++	brcmf_scan_quiesce(cfg);
+ 	wiphy_unregister(cfg->wiphy);
+ 	brcmf_btcoex_detach(cfg);
+ 	wl_deinit_priv(cfg);
