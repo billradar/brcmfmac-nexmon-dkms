@@ -1,0 +1,54 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -8780,6 +8780,7 @@
+ 	err = wl_init_priv(cfg);
+ 	if (err) {
+ 		bphy_err(drvr, "Failed to init iwm_priv (%d)\n", err);
++		brcmf_fweh_quiesce(drvr);
+ 		brcmf_free_vif(vif);
+ 		goto wiphy_out;
+ 	}
+@@ -8910,17 +8911,20 @@
+ 	brcmf_btcoex_quiesce(cfg);
+ 	brcmf_p2p_detach(&cfg->p2p);
+ wiphy_unreg_out:
++	brcmf_fweh_quiesce(drvr);
+ 	brcmf_reg_close(drvr);
+ 	brcmf_btcoex_quiesce(cfg);
+ 	brcmf_scan_quiesce(cfg);
+ 	wiphy_unregister(cfg->wiphy);
+ 	brcmf_btcoex_detach(cfg);
+ priv_out:
++	brcmf_fweh_quiesce(drvr);
+ 	brcmf_reg_close(drvr);
+ 	wl_deinit_priv(cfg);
+ 	brcmf_free_vif(vif);
+ 	ifp->vif = NULL;
+ wiphy_out:
++	brcmf_fweh_quiesce(drvr);
+ 	brcmf_reg_close(drvr);
+ 	if (drvr->config == cfg)
+ 		drvr->config = NULL;
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1394,6 +1394,7 @@
+ 
+ fail:
+ 	bphy_err(drvr, "failed: %d\n", ret);
++	brcmf_fweh_quiesce(drvr);
+ 	brcmf_btcoex_quiesce(drvr->config);
+ 	brcmf_scan_quiesce(drvr->config);
+ 	if (p2p_ifp)
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -382,7 +382,9 @@
+ 	return 0;
+ }
+ 
+-/* Only after transport producers have stopped, before removing interfaces.
++/* Terminal admission close before removing interfaces. The queue lock
++ * prevents new events even if transport producers are still running on
++ * failed start; the fweh allocation must outlive those producers.
+  * Drain queued IF_DEL completions instead of discarding them.
+  * No cfg80211/wiphy lock may be held by the caller.
+  */
