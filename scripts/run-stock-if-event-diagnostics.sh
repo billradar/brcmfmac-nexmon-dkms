@@ -3,6 +3,12 @@
 # Run only after explicit approval and with a physical recovery option.
 set -Eeuo pipefail
 
+# Previous associated rollback crashed the kernel (#50). No live trials
+# until a new reviewed build and recovery protocol are available.
+echo 'RUNTIME_TRIAL=BLOCKED: associated rollback kernel Oops; offline review only' >&2
+echo 'INSTALL_GATE=BLOCKED' >&2
+exit 2
+
 if [[ $EUID != 0 || $# != 4 || (  $4 != --confirm-event-diagnostics && $4 != --confirm-scan-diagnostics && $4 != --confirm-association-diagnostics && $4 != --confirm-stability-diagnostics && $4 != --confirm-link-stability-diagnostics ) || ( $3 != control && $3 != candidate ) ]]; then
     echo "Usage (root): $0 EVIDENCE BASELINE {control|candidate} {--confirm-event-diagnostics|--confirm-scan-diagnostics|--confirm-association-diagnostics|--confirm-stability-diagnostics|--confirm-link-stability-diagnostics}" >&2
     exit 2
