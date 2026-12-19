@@ -1,0 +1,48 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1235,8 +1235,16 @@
+ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (bus_if->drvr && bus_if->drvr->bus_reset.func && !bus_if->removing)
++	if (!bus_if->removing && bus_if->drvr && bus_if->drvr->bus_reset.func)
+ 		schedule_work(&bus_if->drvr->bus_reset);
++	mutex_unlock(&bus_if->bus_reset_lock);
++}
++
++/* Close reset admission before waiting for the SDIO DPC producer. */
++void brcmf_bus_close_reset_admission(struct brcmf_bus *bus_if)
++{
++	mutex_lock(&bus_if->bus_reset_lock);
++	bus_if->removing = true;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -189,6 +189,7 @@
+ 	struct list_head list;
+ };
+ 
++void brcmf_bus_close_reset_admission(struct brcmf_bus *bus_if);
+ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if);
+ void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
+ 
+--- a/brcmfmac/bcmsdh.c
++++ b/brcmfmac/bcmsdh.c
+@@ -1137,6 +1137,7 @@
+ 		 * data worker can arm bus_reset via brcmf_fw_crashed(); close
+ 		 * its admission and drain it first.
+ 		 */
++		brcmf_bus_close_reset_admission(bus_if);
+ 		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
+ 		brcmf_sdio_disable_datawork(sdiodev->bus);
+ 		brcmf_bus_cancel_reset_work(bus_if);
+@@ -1214,6 +1215,7 @@
+ 
+ 	} else {
+ 		/* power will be cut so remove device, probe again in resume */
++		brcmf_bus_close_reset_admission(bus_if);
+ 		brcmf_sdiod_intr_unregister(sdiodev);
+ 		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
+ 		brcmf_sdio_disable_datawork(sdiodev->bus);
