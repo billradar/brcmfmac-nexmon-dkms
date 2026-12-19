@@ -3,6 +3,7 @@
 import argparse
 from pathlib import Path
 import runpy
+import shutil
 import tempfile
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -12,7 +13,7 @@ PATCH = "stock-sdio-terminal-datawork.patch"
 SHA = "47e7e09d21d142a6031b144ac14aac18e264ab2b1cbc92d7c9946d5b6c578073"
 
 
-def verify(source):
+def verify(source, verified_tree=None):
     with tempfile.TemporaryDirectory(prefix="sdio-terminal-") as tmp:
         tree = Path(tmp) / "tree"
         prior["verify"](source, verified_tree=tree)
@@ -39,6 +40,8 @@ def verify(source):
         ordered(section(sdio, "brcmf_sdio_bus_txctl(", "brcmf_sdio_trigger_dpc(bus);"),
                 "if (sdiodev->state != BRCMF_SDIOD_DATA)", "return -EIO")
         print("SDIO_TERMINAL_SOURCE=PASS (permanent remove/probe unwind only; no kernel execution)")
+        if verified_tree is not None:
+            shutil.copytree(tree, verified_tree)
         print("TWELVE_PATCH_SOURCE=PASS")
 
 
