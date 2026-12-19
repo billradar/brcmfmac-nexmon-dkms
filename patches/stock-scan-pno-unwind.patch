@@ -1,0 +1,43 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -1238,9 +1238,10 @@
+ 		while (cfg->int_escan_map) {
+ 			bucket = __ffs(cfg->int_escan_map);
+ 			cfg->int_escan_map &= ~BIT(bucket);
+-			reqid = brcmf_pno_find_reqid_by_bucket(cfg->pno,
+-							       bucket);
++			/* Aborted internal scans only consume the bitmap. */
+ 			if (!aborted) {
++				reqid = brcmf_pno_find_reqid_by_bucket(cfg->pno,
++								       bucket);
+ 				brcmf_dbg(SCAN, "report results: reqid=%llu\n",
+ 					  reqid);
+ 				cfg80211_sched_scan_results(cfg_to_wiphy(cfg),
+@@ -7218,6 +7219,11 @@
+ 	timer_shutdown_sync(&cfg->escan_timeout);
+ 	cancel_work_sync(&cfg->escan_timeout_work);
+ 	brcmf_abort_scanning(cfg);
++	/* Keep PNO state through scan cleanup and wiphy unregister.
++	 * Earlier attach failures may not have allocated it.
++	 */
++	if (cfg->pno)
++		brcmf_pno_detach(cfg);
+ 	brcmf_deinit_priv_mem(cfg);
+ 	brcmf_clear_assoc_ies(cfg);
+ }
+@@ -8860,7 +8866,6 @@
+ 	return cfg;
+ 
+ detach:
+-	brcmf_pno_detach(cfg);
+ 	brcmf_btcoex_detach(cfg);
+ 	brcmf_p2p_detach(&cfg->p2p);
+ wiphy_unreg_out:
+@@ -8886,7 +8891,6 @@
+ 		return;
+ 
+ 	brcmf_reg_close(cfg->pub);
+-	brcmf_pno_detach(cfg);
+ 	brcmf_btcoex_detach(cfg);
+ 	wiphy_unregister(cfg->wiphy);
+ 	wl_deinit_priv(cfg);
