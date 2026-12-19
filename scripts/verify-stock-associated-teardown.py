@@ -154,10 +154,11 @@ int main(void) {
 """
 
 
-def verify(source):
+def verify(source, *, verified_tree=None):
     base = runpy.run_path(str(ROOT / "scripts/verify-stock-baseline.py"))
     files = base["checked_files"](source)
-    with tempfile.TemporaryDirectory(prefix="stock-associated-teardown-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="stock-associated-teardown-",
+                                     dir=verified_tree.parent if verified_tree is not None else None) as tmp:
         tree = Path(tmp) / "source"
         tree.mkdir()
         for rel, digest in files.items():
@@ -209,7 +210,16 @@ def verify(source):
         subprocess.run(["cc", "-std=c11", "-Wall", "-Wextra", "-Werror", "-pthread", str(c), "-o", str(binary)],
                        check=True, timeout=30)
         subprocess.run([str(binary)], check=True, timeout=15)
+        # Compile caller receives the same checked tree, never the user's source.
+        result = {"patches": dict(applied, **EXTRA),
+                  "changed_source_sha256": {str(rel): base["sha"](tree / rel)
+                                            for rel in files if str(rel) in changed}}
+        if verified_tree is not None:
+            shutil.copytree(tree, verified_tree)
+            require(all(base["sha"](verified_tree / rel) == base["sha"](tree / rel)
+                        for rel in files), "verified tree copy mismatch")
     print("ASSOCIATED_TEARDOWN_SOURCE=PASS (eight pinned patches; host stubs and source checks only)")
+    return result
 
 
 def main():
