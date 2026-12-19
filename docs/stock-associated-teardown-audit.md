@@ -1,0 +1,20 @@
+# Associated teardown review (offline, blocked)
+
+Target: Raspberry Pi 4 BCM4345/6 SDIO, 6.18.67+rpt-rpi-v8. Six-patch build report SHA256 141cc64dc751cae87b7ca8f264cd992fcea40e2db64d11003b3549a638435faf. The associated rollback on 2026-12-19 Oopsed with NULL x0 in brcmf_fil_iovar_data_get from brcmf_cfg80211_reg_notifier and cfg80211 disconnect_work. Reboot restored installed source version 94BF69EF1B0B11D2963D17E and autoprobe=1. No traffic pass or rollback pass for that run.
+
+## Reviewed paths
+
+* **Regulatory notifier**: #51 closes a per-wiphy mutex gate before primary protocol/interface removal and full detach. This protects the notifier's nested band/channel lookup and sleeping firmware calls, not arbitrary readers. #52 extends closure to cfg attach unwind and normal cfg detach. No mutex held across unregister, RCU grace period or work cancellation. cfg pointer is cleared before free; no change to country validation.
+* **Scan timeout**: wl_deinit_priv previously freed private scan memory before normal detach cancelled escan_timeout_work, and the error unwind lacked that cancellation. Stop the initialized timer producer permanently and drain work before abort/free in wl_deinit_priv. Both callers are initialized-private destruction paths. This is not proof of scan-interface lifetime before that point.
+* **Address notifiers**: full detach unregisters IPv4/IPv6 notifiers ahead of interface removal. IPv4 fallback uses primary mapping; partial interface deletion needs separate serialization review. IPv6 worker and multicast worker cancellation already occurs in primary netdev teardown. Verify lock ordering in the exact target, not merely function names.
+* **BT coexistence**: timer/work paths brcmf_btcoex_handler, brcmf_btcoex_boost_wifi, brcmf_btcoex_restore_part1 retain a vif or relookup primary; detach cancels only after interface removal. A late NULL or stale vif remains plausible, even though this trace was regulatory. Need a separate lifetime/producer admission solution and association with Bluetooth tests. Do not imply #51's mutex protects these callbacks.
+* **Escan/PNO**: escan_timeout_worker uses escan_info.ifp and can run earlier than wl_deinit_priv; PNO callbacks and asynchronous firmware events can also touch cfg/ifp. Early timer shutdown at final private unwind alone does not protect before interface destruction. Audit producer shutdown, completion ownership and callback locking before any runtime retry.
+* **Firmware event queue**: full detach removes interfaces before brcmf_bus_stop and brcmf_fweh_detach. #34 drains cancelled queued allocations, but does not establish a general reference for sleeping event handlers. Need to review stop-accepting/drain and IF_DEL handoff ordering together; do not simply move fweh detach before interface removal (other paths may require it).
+* **P2P and cfg_to_ndev**: cfg_to_ndev dereferences primary lookup; many callers assume active wiphy. Existing RTNL/wiphy handling for P2P no-netdev does not establish blanket lifetime for other paths. No change to P2P/monitor behaviour in this patch.
+* **Transport removal**: SDIO unregisters IRQ then calls core detach; datawork/protocol teardown and claims must be reconciled with new sleepable gate. PCIe/USB are not runtime validated here. Exact-target ABI (including any struct layout/CRC changes) is not yet tested.
+
+## Scope and decision
+
+Only the regulator callback, private unwind and late scan buffer teardown are changed in these two additive patches. Other items above are open review blockers, not resolved findings. No sleep-only workaround, no forced unload, no permanent module or firmware changes. Source/text and host tests cannot establish actual kernel lock ordering, workqueue scheduling or safe remote recovery. Existing six-patch reports must never be reused as evidence for the corrected build.
+
+RUNTIME_TRIAL=BLOCKED; INSTALL_GATE=BLOCKED. Require separate compile/ABI review, unresolved lifetime review, a physical recovery option and a controlled fresh trial before changing either gate.
