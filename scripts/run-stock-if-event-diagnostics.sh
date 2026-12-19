@@ -150,11 +150,29 @@ armed=0
 profile_attempted=0
 start=$(date '+%Y-%m-%d %H:%M:%S')
 mark() { printf 'PHASE=%s TIME=%s MODE=%s\n' "$1" "$(date --iso-8601=ns)" "$MODE"; }
+# Future trial breadcrumbs only: the top-level crash gate remains closed.
+# Mark each blocking operation before calling it; a missing end means it
+# did not return, not proof of a specific kernel deadlock.
+step() {
+    local name=$1
+    shift
+    mark "${name}_start"
+    if "$@"; then
+        mark "${name}_end"
+    else
+        mark "${name}_failed"
+        return 1
+    fi
+}
+set_autoprobe() { printf '%s\n' "$1" > "$AUTO"; }
+unbind_device() { printf '%s\n' "$1" > "$DRIVER/unbind"; }
+bind_device() { printf '%s\n' "$1" > "$DRIVER/bind"; }
+
 unbind_wifi() {
     local f
     for f in "$F2" "$F1"; do
         if [[ -L "$DRIVER/$f" ]]; then
-            printf '%s\n' "$f" > "$DRIVER/unbind" || return 1
+            step "sdio_unbind_${f}" unbind_device "$f" || return 1
         fi
     done
 }
@@ -162,7 +180,7 @@ remove_family() {
     local m
     for m in brcmfmac_cyw brcmfmac brcmutil; do
         if [[ -d /sys/module/$m ]]; then
-            rmmod "$m" || return 1
+            step "module_remove_${m}" rmmod "$m" || return 1
         fi
     done
 }
@@ -170,7 +188,7 @@ bind_wifi() {
     local f
     for f in "$F1" "$F2"; do
         if [[ ! -L "$DRIVER/$f" ]]; then
-            printf '%s\n' "$f" > "$DRIVER/bind" || return 1
+            step "sdio_bind_${f}" bind_device "$f" || return 1
         fi
     done
 }
@@ -186,12 +204,14 @@ wait_wifi() {
 restore() {
     # Never force a module unload. On any failure restore the bus flag and
     # request physical recovery rather than continuing with mixed modules.
-    printf '0\n' > "$AUTO" &&
-        unbind_wifi && remove_family &&
-        modprobe --ignore-install brcmutil &&
-        modprobe --ignore-install brcmfmac debug=0 &&
-        modprobe --ignore-install brcmfmac_cyw &&
-        bind_wifi && wait_wifi
+    step rollback_autoprobe_off set_autoprobe 0 &&
+        step rollback_unbind unbind_wifi &&
+        step rollback_remove remove_family &&
+        step rollback_load_brcmutil modprobe --ignore-install brcmutil &&
+        step rollback_load_brcmfmac modprobe --ignore-install brcmfmac debug=0 &&
+        step rollback_load_cyw modprobe --ignore-install brcmfmac_cyw &&
+        step rollback_bind bind_wifi &&
+        step rollback_wait_wifi wait_wifi
 }
 cleanup() {
     local status=$?
@@ -210,7 +230,7 @@ cleanup() {
         echo "===== Restoring installed stock driver ====="
         restore
         local restore_rc=$?
-        printf '1\n' > "$AUTO"
+        step rollback_autoprobe_on set_autoprobe 1
         local auto_rc=$?
         if ((restore_rc || auto_rc)); then
             echo "ROLLBACK=BLOCKED: do not force unload; use physical recovery/reboot" >&2
