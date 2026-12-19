@@ -1,0 +1,106 @@
+--- a/brcmfmac/btcoex.c
++++ b/brcmfmac/btcoex.c
+@@ -11,6 +11,7 @@
+ #include <brcmu_utils.h>
+ #include <defs.h>
+ #include "core.h"
++#include "bus.h"
+ #include "debug.h"
+ #include "fwil.h"
+ #include "fwil_types.h"
+@@ -416,6 +417,37 @@
+ 	btci->vif = NULL;
+ }
+ 
++/* Retire a borrowed session before its VIF or ifp is unpublished.
++ * Keep this cfg closed after an active-owner removal: do not let a queued
++ * invocation advance a replacement session. Terminal quiesce drains work.
++ * No work wait is performed here under caller RTNL/wiphy locks.
++ */
++void brcmf_btcoex_retire_vif(struct brcmf_cfg80211_info *cfg,
++                            struct brcmf_cfg80211_vif *vif)
++{
++	struct brcmf_btcoex_info *btci;
++
++	if (!cfg || !vif || !cfg->btcoex)
++		return;
++	btci = cfg->btcoex;
++	mutex_lock(&btci->admission_lock);
++	vif->btcoex_retired = true;
++	if (!btci->closing && btci->vif == vif) {
++		WRITE_ONCE(btci->closing, true);
++		timer_shutdown_sync(&btci->timer);
++		btci->timer_on = false;
++		/* Restore while the retiring owner is still published. */
++		if (brcmf_get_ifp(cfg->pub, 0) && vif->ifp &&
++		    cfg->pub->bus_if->state == BRCMF_BUS_UP) {
++			brcmf_btcoex_boost_wifi(btci, false);
++			brcmf_btcoex_restore_part1(btci);
++		}
++		btci->vif = NULL;
++		btci->bt_state = BRCMF_BT_DHCP_IDLE;
++	}
++	mutex_unlock(&btci->admission_lock);
++}
++
+ /* Called after terminal quiesce and unregister, not on a live interface. */
+ void brcmf_btcoex_detach(struct brcmf_cfg80211_info *cfg)
+ {
+@@ -480,7 +512,7 @@
+ 	if (!btci)
+ 		return mode == BRCMF_BTCOEX_ENABLED ? 0 : -ESHUTDOWN;
+ 	mutex_lock(&btci->admission_lock);
+-	if (btci->closing) {
++	if (btci->closing || vif->btcoex_retired) {
+ 		err = mode == BRCMF_BTCOEX_ENABLED ? 0 : -ESHUTDOWN;
+ 		goto out;
+ 	}
+--- a/brcmfmac/btcoex.h
++++ b/brcmfmac/btcoex.h
+@@ -12,6 +12,8 @@
+ 
+ int brcmf_btcoex_attach(struct brcmf_cfg80211_info *cfg);
+ void brcmf_btcoex_quiesce(struct brcmf_cfg80211_info *cfg);
++void brcmf_btcoex_retire_vif(struct brcmf_cfg80211_info *cfg,
++			    struct brcmf_cfg80211_vif *vif);
+ void brcmf_btcoex_detach(struct brcmf_cfg80211_info *cfg);
+ int brcmf_btcoex_set_mode(struct brcmf_cfg80211_vif *vif,
+ 			  enum brcmf_btcoex_mode mode, u16 duration);
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -6284,6 +6284,7 @@
+ 
+ void brcmf_free_vif(struct brcmf_cfg80211_vif *vif)
+ {
++	brcmf_btcoex_retire_vif(wdev_to_cfg(&vif->wdev), vif);
+ 	list_del(&vif->list);
+ 	kfree(vif);
+ }
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -249,6 +249,7 @@
+ 	u32 mgmt_tx_id;
+ 	u16 mgmt_rx_reg;
+ 	bool mbss;
++	bool btcoex_retired;
+ 	int is_11d;
+ 	s32 cqm_rssi_low;
+ 	s32 cqm_rssi_high;
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -750,6 +750,7 @@
+ {
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
+ 
++	brcmf_btcoex_retire_vif(ifp->drvr->config, ifp->vif);
+ 	brcmf_rx_unpublish_if(ifp);
+ 	brcmf_proto_bcdc_reorder_if(ifp, false);
+ 
+@@ -1027,6 +1028,7 @@
+ 		return;
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", ifp->bsscfgidx,
+ 		  ifp->ifidx);
++	brcmf_btcoex_retire_vif(ifp->drvr->config, ifp->vif);
+ 	if (!ifp->bsscfgidx)
+ 		brcmf_reg_close(ifp->drvr);
+ 	brcmf_proto_del_if(ifp->drvr, ifp);
