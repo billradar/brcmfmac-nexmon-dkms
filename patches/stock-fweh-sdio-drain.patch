@@ -1,0 +1,49 @@
+--- a/brcmfmac/fweh.h
++++ b/brcmfmac/fweh.h
+@@ -383,6 +383,7 @@
+ const char *brcmf_fweh_event_name(enum brcmf_fweh_event_code code);
+ 
+ int brcmf_fweh_attach(struct brcmf_pub *drvr);
++void brcmf_fweh_quiesce(struct brcmf_pub *drvr);
+ void brcmf_fweh_detach(struct brcmf_pub *drvr);
+ int brcmf_fweh_register(struct brcmf_pub *drvr, enum brcmf_fweh_event_code code,
+ 			int (*handler)(struct brcmf_if *ifp,
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -380,6 +380,26 @@
+ 	fweh->closing = false;
+ 	INIT_LIST_HEAD(&fweh->event_q);
+ 	return 0;
++}
++
++/* Only after transport producers have stopped, before removing interfaces.
++ * Drain queued IF_DEL completions instead of discarding them.
++ * No cfg80211/wiphy lock may be held by the caller.
++ */
++void brcmf_fweh_quiesce(struct brcmf_pub *drvr)
++{
++	struct brcmf_fweh_info *fweh;
++	unsigned long flags;
++
++	if (!drvr)
++		return;
++	fweh = drvr->fweh;
++	if (!fweh || !fweh->event_work.func)
++		return;
++	spin_lock_irqsave(&fweh->evt_q_lock, flags);
++	fweh->closing = true;
++	spin_unlock_irqrestore(&fweh->evt_q_lock, flags);
++	flush_work(&fweh->event_work);
+ }
+ 
+ /**
+--- a/brcmfmac/sdio.c
++++ b/brcmfmac/sdio.c
+@@ -4808,6 +4808,7 @@
+ 		 */
+ 		brcmf_sdiod_change_state(bus->sdiodev, BRCMF_SDIOD_DOWN);
+ 		brcmf_sdio_disable_datawork(bus);
++		brcmf_fweh_quiesce(bus->sdiodev->bus_if->drvr);
+ 		brcmf_detach(bus->sdiodev->dev);
+ 		brcmf_free(bus->sdiodev->dev);
+ 
