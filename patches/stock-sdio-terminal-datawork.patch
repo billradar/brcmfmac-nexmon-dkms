@@ -1,0 +1,101 @@
+--- a/brcmfmac/sdio.c
++++ b/brcmfmac/sdio.c
+@@ -4679,6 +4679,8 @@
+ 	sdiodev->bus = bus;
+ 	skb_queue_head_init(&bus->glom);
+ 	INIT_WORK(&bus->datawork, brcmf_sdio_dataworker);
++	/* Initialize before any probe failure can reach terminal remove. */
++	timer_setup(&bus->timer, brcmf_sdio_watchdog, 0);
+ 	bus->txbound = BRCMF_TXBOUND;
+ 	bus->rxbound = BRCMF_RXBOUND;
+ 	bus->txminmax = BRCMF_TXMINMAX;
+@@ -4707,8 +4709,6 @@
+ 	init_waitqueue_head(&bus->ctrl_wait);
+ 	init_waitqueue_head(&bus->dcmd_resp_wait);
+ 
+-	/* Set up the watchdog timer */
+-	timer_setup(&bus->timer, brcmf_sdio_watchdog, 0);
+ 	/* Initialize watchdog thread */
+ 	init_completion(&bus->watchdog_wait);
+ 	bus->watchdog_tsk = kthread_run(brcmf_sdio_watchdog_thread,
+@@ -4773,10 +4773,11 @@
+ 	return ret;
+ }
+ 
+-void brcmf_sdio_cancel_datawork(struct brcmf_sdio *bus)
++/* Terminal only: this bus instance will be destroyed, never re-enabled. */
++void brcmf_sdio_disable_datawork(struct brcmf_sdio *bus)
+ {
+ 	if (bus)
+-		cancel_work_sync(&bus->datawork);
++		disable_work_sync(&bus->datawork);
+ }
+ 
+ /* Detach and free everything */
+@@ -4785,6 +4786,11 @@
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+ 	if (bus) {
++		/* Permanently stop the watchdog producer, including early probe
++		 * failure paths. The timer is initialized with datawork.
++		 */
++		timer_shutdown_sync(&bus->timer);
++		bus->wd_active = false;
+ 		/* Stop watchdog task */
+ 		if (bus->watchdog_tsk) {
+ 			get_task_struct(bus->watchdog_tsk);
+@@ -4796,10 +4802,15 @@
+ 		/* De-register interrupt handler */
+ 		brcmf_sdiod_intr_unregister(bus->sdiodev);
+ 
++		/* Permanent removal only: reject new transport requests, and
++		 * drain/disable DPC before freeing its core consumers.
++		 * Earlier terminal callers may already have disabled the work.
++		 */
++		brcmf_sdiod_change_state(bus->sdiodev, BRCMF_SDIOD_DOWN);
++		brcmf_sdio_disable_datawork(bus);
+ 		brcmf_detach(bus->sdiodev->dev);
+ 		brcmf_free(bus->sdiodev->dev);
+ 
+-		cancel_work_sync(&bus->datawork);
+ 		if (bus->brcmf_wq)
+ 			destroy_workqueue(bus->brcmf_wq);
+ 
+--- a/brcmfmac/sdio.h
++++ b/brcmfmac/sdio.h
+@@ -392,7 +392,7 @@
+ int brcmf_sdio_probe(struct brcmf_sdio_dev *sdiodev);
+ void brcmf_sdio_remove(struct brcmf_sdio *bus);
+ void brcmf_sdio_isr(struct brcmf_sdio *bus, bool in_isr);
+-void brcmf_sdio_cancel_datawork(struct brcmf_sdio *bus);
++void brcmf_sdio_disable_datawork(struct brcmf_sdio *bus);
+ 
+ void brcmf_sdio_wd_timer(struct brcmf_sdio *bus, bool active);
+ void brcmf_sdio_wowl_config(struct device *dev, bool enabled);
+--- a/brcmfmac/bcmsdh.c
++++ b/brcmfmac/bcmsdh.c
+@@ -1134,10 +1134,11 @@
+ 
+ 		/* Drain bus_reset before the shared brcmf_sdiod_remove()
+ 		 * teardown, which the SDIO reset callback also reaches.  The
+-		 * data worker can arm bus_reset via brcmf_fw_crashed(); cancel
+-		 * it first.
++		 * data worker can arm bus_reset via brcmf_fw_crashed(); close
++		 * its admission and drain it first.
+ 		 */
+-		brcmf_sdio_cancel_datawork(sdiodev->bus);
++		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
++		brcmf_sdio_disable_datawork(sdiodev->bus);
+ 		brcmf_bus_cancel_reset_work(bus_if);
+ 
+ 		/* only proceed with rest of cleanup if func 1 */
+@@ -1214,7 +1215,8 @@
+ 	} else {
+ 		/* power will be cut so remove device, probe again in resume */
+ 		brcmf_sdiod_intr_unregister(sdiodev);
+-		brcmf_sdio_cancel_datawork(sdiodev->bus);
++		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
++		brcmf_sdio_disable_datawork(sdiodev->bus);
+ 		brcmf_bus_cancel_reset_work(bus_if);
+ 		ret = brcmf_sdiod_remove(sdiodev);
+ 		if (ret)
