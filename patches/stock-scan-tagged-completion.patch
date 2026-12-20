@@ -1,0 +1,140 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -1190,7 +1190,7 @@
+ 	struct brcmf_scan_params_v2_le params_v2_le;
+ 	struct cfg80211_scan_request *scan_request;
+ 	u64 reqid;
+-	u32 bucket;
++	u32 bucket, internal_map;
+ 	s32 err = 0;
+ 
+ 	brcmf_dbg(SCAN, "Enter\n");
+@@ -1200,6 +1200,7 @@
+ 	if (READ_ONCE(cfg->scan_closing))
+ 		return -ESHUTDOWN;
+ 	scan_request = xchg(&cfg->scan_request, NULL);
++	internal_map = xchg(&cfg->int_escan_map, 0);
+ 
+ 	timer_delete_sync(&cfg->escan_timeout);
+ 
+@@ -1233,12 +1234,12 @@
+ 	 * e-scan can be initiated internally
+ 	 * which takes precedence.
+ 	 */
+-	if (cfg->int_escan_map) {
++	if (internal_map) {
+ 		brcmf_dbg(SCAN, "scheduled scan completed (%x)\n",
+-			  cfg->int_escan_map);
+-		while (cfg->int_escan_map) {
+-			bucket = __ffs(cfg->int_escan_map);
+-			cfg->int_escan_map &= ~BIT(bucket);
++			  internal_map);
++		while (internal_map) {
++			bucket = __ffs(internal_map);
++			internal_map &= ~BIT(bucket);
+ 			/* Aborted internal scans only consume the bitmap. */
+ 			if (!aborted) {
+ 				reqid = brcmf_pno_find_reqid_by_bucket(cfg->pno,
+@@ -1249,7 +1250,8 @@
+ 							    reqid);
+ 			}
+ 		}
+-	} else if (scan_request) {
++	}
++	if (scan_request) {
+ 		struct cfg80211_scan_info info = {
+ 			.aborted = aborted,
+ 		};
+@@ -1489,7 +1491,7 @@
+ 	}
+ 
+ 	params->action = cpu_to_le16(WL_ESCAN_ACTION_START);
+-	params->sync_id = cpu_to_le16(0x1234);
++	params->sync_id = cpu_to_le16((u16)atomic_inc_return(&cfg->scan_sync_id));
+ 
+ 	err = brcmf_fil_iovar_data_set(ifp, "escan", params, params_size);
+ 	if (err) {
+@@ -1568,7 +1570,7 @@
+ 
+ 	brcmf_dbg(SCAN, "START ESCAN\n");
+ 
+-	cfg->scan_request = request;
++	WRITE_ONCE(cfg->scan_request, request);
+ 	set_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+ 
+ 	cfg->escan_info.run = brcmf_run_escan;
+@@ -1598,7 +1600,7 @@
+ scan_out:
+ 	bphy_err(drvr, "scan error (%d)\n", err);
+ 	clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+-	cfg->scan_request = NULL;
++	cmpxchg(&cfg->scan_request, request, NULL);
+ 	return err;
+ }
+ 
+@@ -3713,6 +3715,20 @@
+ 
+ 	status = e->status;
+ 
++	/* Some terminal notifications have no result header. Preserve
++	 * their legacy handling; reject only a well-formed tagged result
++	 * that belongs to an earlier scan. This is not a full event lease.
++	 */
++	if (data && e->datalen >= WL_ESCAN_RESULTS_FIXED_SIZE) {
++		escan_result_le = data;
++		escan_buflen = le32_to_cpu(escan_result_le->buflen);
++		if (escan_buflen >= WL_ESCAN_RESULTS_FIXED_SIZE &&
++		    escan_buflen <= e->datalen &&
++		    le16_to_cpu(escan_result_le->sync_id) !=
++		    (u16)atomic_read(&cfg->scan_sync_id))
++			return 0;
++	}
++
+ 	if (status == BRCMF_E_STATUS_ABORT)
+ 		goto exit;
+ 
+@@ -3814,6 +3830,7 @@
+ 			    brcmf_cfg80211_escan_handler);
+ 	cfg->escan_info.escan_state = WL_ESCAN_STATE_IDLE;
+ 	cfg->scan_closing = false;
++	atomic_set(&cfg->scan_sync_id, 0x1233);
+ 	/* Init scan_timeout timer */
+ 	timer_setup(&cfg->escan_timeout, brcmf_escan_timeout, 0);
+ 	INIT_WORK(&cfg->escan_timeout_work,
+@@ -3898,12 +3915,13 @@
+ 	brcmf_dbg(SCAN, "start internal scan: map=%u\n", fwmap);
+ 	set_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+ 	cfg->escan_info.run = brcmf_run_escan;
++	WRITE_ONCE(cfg->int_escan_map, fwmap);
+ 	err = brcmf_do_escan(ifp, request);
+ 	if (err) {
++		cmpxchg(&cfg->int_escan_map, fwmap, 0);
+ 		clear_bit(BRCMF_SCAN_STATUS_BUSY, &cfg->scan_status);
+ 		return err;
+ 	}
+-	cfg->int_escan_map = fwmap;
+ 	return 0;
+ }
+ 
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -386,6 +386,7 @@
+ 	struct dentry *debugfsdir;
+ 	struct escan_info escan_info;
+ 	bool scan_closing;
++	atomic_t scan_sync_id;
+ 	struct timer_list escan_timeout;
+ 	struct work_struct escan_timeout_work;
+ 	struct list_head vif_list;
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -749,7 +749,8 @@
+ 	/* set the escan specific parameters */
+ 	p2p_params->eparams.version = cpu_to_le32(BRCMF_ESCAN_REQ_VERSION);
+ 	p2p_params->eparams.action =  cpu_to_le16(WL_ESCAN_ACTION_START);
+-	p2p_params->eparams.sync_id = cpu_to_le16(0x1234);
++	p2p_params->eparams.sync_id =
++		cpu_to_le16((u16)atomic_inc_return(&p2p->cfg->scan_sync_id));
+ 	/* perform p2p scan on primary device */
+ 	ret = brcmf_fil_bsscfg_data_set(vif->ifp, "p2p_scan", memblk, memsize);
+ 	if (!ret)
