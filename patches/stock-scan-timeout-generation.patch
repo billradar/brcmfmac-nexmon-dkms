@@ -1,0 +1,59 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -1591,7 +1591,8 @@
+ 	if (err)
+ 		goto scan_out;
+ 
+-	/* Arm scan timeout timer */
++	/* Bind timeout work to the scan generation that armed this timer. */
++	WRITE_ONCE(cfg->scan_timeout_id, (u32)atomic_read(&cfg->scan_sync_id));
+ 	mod_timer(&cfg->escan_timeout,
+ 		  jiffies + msecs_to_jiffies(BRCMF_ESCAN_TIMER_INTERVAL_MS));
+ 
+@@ -3635,10 +3636,16 @@
+ 			container_of(work, struct brcmf_cfg80211_info,
+ 				     escan_timeout_work);
+ 
+-	if (READ_ONCE(cfg->scan_closing))
+-		return;
+-	brcmf_inform_bss(cfg);
+-	brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, true);
++	u32 id = READ_ONCE(cfg->scan_timeout_work_id);
++
++	wiphy_lock(cfg->wiphy);
++	if (!READ_ONCE(cfg->scan_closing) &&
++	    id == (u32)atomic_read(&cfg->scan_sync_id) &&
++	    READ_ONCE(cfg->scan_request) && cfg->escan_info.ifp) {
++		brcmf_inform_bss(cfg);
++		brcmf_notify_escan_complete(cfg, cfg->escan_info.ifp, true, true);
++	}
++	wiphy_unlock(cfg->wiphy);
+ }
+ 
+ static void brcmf_escan_timeout(struct timer_list *t)
+@@ -3646,10 +3653,13 @@
+ 	struct brcmf_cfg80211_info *cfg =
+ 			timer_container_of(cfg, t, escan_timeout);
+ 	struct brcmf_pub *drvr = cfg->pub;
++	u32 id = READ_ONCE(cfg->scan_timeout_id);
+ 
+ 	if (READ_ONCE(cfg->scan_closing))
+ 		return;
+-	if (cfg->int_escan_map || cfg->scan_request) {
++	if (READ_ONCE(cfg->scan_request) &&
++	    id == (u32)atomic_read(&cfg->scan_sync_id)) {
++		WRITE_ONCE(cfg->scan_timeout_work_id, id);
+ 		bphy_err(drvr, "timer expired\n");
+ 		schedule_work(&cfg->escan_timeout_work);
+ 	}
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -387,6 +387,8 @@
+ 	struct escan_info escan_info;
+ 	bool scan_closing;
+ 	atomic_t scan_sync_id;
++	u32 scan_timeout_id;
++	u32 scan_timeout_work_id;
+ 	struct timer_list escan_timeout;
+ 	struct work_struct escan_timeout_work;
+ 	struct list_head vif_list;
