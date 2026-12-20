@@ -1,0 +1,92 @@
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -129,17 +129,42 @@
+ 	return err;
+ }
+ 
++/* Pair the special DEL/CHANGE slot with its queued epoch. This is a
++ * stale-queue filter, not a lease across the sleeping handler.
++ */
++static struct brcmf_if *
++brcmf_fweh_lookup_if_event(struct brcmf_pub *drvr,
++			 const struct brcmf_fweh_queue_item *event,
++			 const struct brcmf_if_event *ifevent)
++{
++	struct brcmf_if *ifp = NULL;
++	unsigned long flags;
++	u8 bss = ifevent->bsscfgidx;
++
++	if (bss >= BRCMF_MAX_IFS)
++		return NULL;
++	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	if (event->if_epoch + !event->if_epoch_bound ==
++	    (u32)atomic_read(&drvr->if_event_epoch[bss]))
++		ifp = smp_load_acquire(&drvr->iflist[bss]);
++	if (ifp && ifp->ifidx != ifevent->ifidx)
++		ifp = NULL;
++	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++	return ifp;
++}
++
+ /**
+  * brcmf_fweh_handle_if_event() - handle IF event.
+  *
+  * @drvr: driver information object.
+  * @emsg: event message object.
+- * @data: event object.
++ * @event: queued event object.
+  */
+ static void brcmf_fweh_handle_if_event(struct brcmf_pub *drvr,
+ 				       struct brcmf_event_msg *emsg,
+-				       void *data)
+-{
++				       struct brcmf_fweh_queue_item *event)
++{
++	void *data = event->data;
+ 	struct brcmf_if_event *ifevent = data;
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
+@@ -175,7 +200,14 @@
+ 		return;
+ 	}
+ 
+-	ifp = drvr->iflist[ifevent->bsscfgidx];
++	if (ifevent->action == BRCMF_E_IF_DEL ||
++	    ifevent->action == BRCMF_E_IF_CHANGE) {
++		ifp = brcmf_fweh_lookup_if_event(drvr, event, ifevent);
++		if (!ifp)
++			return;
++	} else {
++		ifp = drvr->iflist[ifevent->bsscfgidx];
++	}
+ 
+ 	if (ifevent->action == BRCMF_E_IF_ADD) {
+ 		brcmf_dbg(EVENT, "adding %s (%pM)\n", emsg->ifname,
+@@ -361,7 +393,7 @@
+ 
+ 		/* special handling of interface event */
+ 		if (event->code == BRCMF_E_IF) {
+-			brcmf_fweh_handle_if_event(drvr, &emsg, event->data);
++			brcmf_fweh_handle_if_event(drvr, &emsg, event);
+ 			goto event_free;
+ 		}
+ 
+@@ -616,7 +648,17 @@
+ 	event->datalen = datalen;
+ 	event->ifidx = event_packet->msg.ifidx;
+ 	bss = fwevt_idx == BRCMF_E_TDLS_PEER_EVENT ? 0 : event_packet->msg.bsscfgidx;
+-	if (fwevt_idx != BRCMF_E_IF && bss < BRCMF_MAX_IFS) {
++	/* IF payload, not the outer event header, selects the interface. */
++	if (fwevt_idx == BRCMF_E_IF) {
++		const struct brcmf_if_event *ifevent = data;
++
++		if (datalen < sizeof(*ifevent)) {
++			kfree(event);
++			return;
++		}
++		bss = ifevent->bsscfgidx;
++	}
++	if (bss < BRCMF_MAX_IFS) {
+ 		spin_lock_irqsave(&drvr->if_event_lock, flags);
+ 		event->if_epoch = (u32)atomic_read(&drvr->if_event_epoch[bss]);
+ 		event->if_epoch_bound = !!READ_ONCE(drvr->iflist[bss]);
