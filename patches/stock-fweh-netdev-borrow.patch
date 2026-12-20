@@ -1,0 +1,160 @@
+--- a/brcmfmac/core.h
++++ b/brcmfmac/core.h
+@@ -190,6 +190,9 @@
+  * @fwil_fwerr: flag indicating fwil layer should return firmware error codes.
+  */
+ struct brcmf_if {
++	/* Protected by drvr->if_event_lock. Ready is never cleared. */
++	bool fweh_netdev_ready;
++	bool fweh_retiring;
+ 	struct brcmf_pub *drvr;
+ 	struct brcmf_cfg80211_vif *vif;
+ 	struct net_device *ndev;
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -713,6 +713,7 @@
+ {
+ 	struct brcmf_pub *drvr = ifp->drvr;
+ 	struct net_device *ndev;
++	unsigned long flags;
+ 	s32 err;
+ 
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d mac=%pM\n", ifp->bsscfgidx,
+@@ -744,6 +745,9 @@
+ 	netif_carrier_off(ndev);
+ 
+ 	ndev->priv_destructor = brcmf_cfg80211_free_netdev;
++	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	ifp->fweh_netdev_ready = true;
++	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
+ 	brcmf_dbg(INFO, "%s: Broadcom Dongle Host Driver\n", ndev->name);
+ 	brcmf_proto_bcdc_reorder_if(ifp, true);
+ 	return 0;
+@@ -754,9 +758,26 @@
+ 	return -EBADE;
+ }
+ 
++/* Prevent new ordinary event borrows before protocol or netdev teardown.
++ * Do not wait for the event worker here: callers may hold RTNL/wiphy locks.
++ */
++static bool brcmf_fweh_close_if(struct brcmf_if *ifp)
++{
++	struct brcmf_pub *drvr = ifp->drvr;
++	unsigned long flags;
++	bool ready;
++
++	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	ifp->fweh_retiring = true;
++	ready = ifp->fweh_netdev_ready;
++	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++	return ready;
++}
++
+ void brcmf_net_detach(struct net_device *ndev, bool locked)
+ {
+ 	struct brcmf_if *ifp = netdev_priv(ndev);
++	bool ready = brcmf_fweh_close_if(ifp);
+ 
+ 	brcmf_btcoex_retire_vif(ifp->drvr->config, ifp->vif);
+ 	brcmf_rx_unpublish_if(ifp);
+@@ -767,10 +788,13 @@
+ 			cfg80211_unregister_netdevice(ndev);
+ 		else
+ 			unregister_netdev(ndev);
+-	} else {
++	} else if (!ready) {
+ 		brcmf_cfg80211_free_netdev(ndev);
+ 		free_netdev(ndev);
+ 	}
++	/* A successfully registered interface is owned by netdev teardown;
++	 * never invoke its destructor manually after unregister starts.
++	 */
+ }
+ 
+ static int brcmf_net_mon_open(struct net_device *ndev)
+@@ -1040,6 +1064,7 @@
+ 		return;
+ 	brcmf_dbg(TRACE, "Enter, bsscfgidx=%d, ifidx=%d\n", ifp->bsscfgidx,
+ 		  ifp->ifidx);
++	brcmf_fweh_close_if(ifp);
+ 	brcmf_btcoex_retire_vif(ifp->drvr->config, ifp->vif);
+ 	if (!ifp->bsscfgidx)
+ 		brcmf_reg_close(ifp->drvr);
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -269,6 +269,41 @@
+ 	return event;
+ }
+ 
++/* Acquire a netdev storage reference while the slot is still published.
++ * Registered netdevs are released by netdev teardown, not the event worker.
++ * Non-netdev P2P interfaces still need an independent lifetime mechanism.
++ */
++static struct brcmf_if *
++brcmf_fweh_borrow_if(struct brcmf_pub *drvr,
++		    const struct brcmf_fweh_queue_item *event, u8 bss,
++		    struct net_device **ndev)
++{
++	struct brcmf_if *ifp = NULL;
++	unsigned long flags;
++
++	*ndev = NULL;
++	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	if (event->if_epoch + !event->if_epoch_bound !=
++	    (u32)atomic_read(&drvr->if_event_epoch[bss]))
++		goto out;
++	ifp = smp_load_acquire(&drvr->iflist[bss]);
++	if (!ifp)
++		goto out;
++	if (ifp->fweh_retiring ||
++	    (ifp->ndev && (!ifp->fweh_netdev_ready ||
++			   ifp->ndev->reg_state != NETREG_REGISTERED))) {
++		ifp = NULL;
++		goto out;
++	}
++	if (ifp->ndev) {
++		*ndev = ifp->ndev;
++		dev_hold(*ndev);
++	}
++out:
++	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++	return ifp;
++}
++
+ /**
+  * brcmf_fweh_event_worker() - firmware event worker.
+  *
+@@ -290,7 +325,7 @@
+ 	while ((event = brcmf_fweh_dequeue_event(fweh))) {
+ 		enum brcmf_fweh_event_code code;
+ 		u8 bss;
+-		unsigned long flags;
++		struct net_device *ndev;
+ 
+ 		brcmf_fweh_map_fwevt_code(fweh, event->code, &code);
+ 		brcmf_dbg(EVENT, "event %s (%u:%u) ifidx %u bsscfg %u addr %pM\n",
+@@ -331,20 +366,13 @@
+ 		}
+ 
+ 		bss = event->code == BRCMF_E_TDLS_PEER_EVENT ? 0 : emsg.bsscfgidx;
+-		/* Events queued in an empty slot may follow the next IF_ADD,
+-		 * but cannot be rebound to arbitrary subsequent publications.
+-		 * This does not pin a sleeping handler after dispatch.
+-		 */
+-		spin_lock_irqsave(&drvr->if_event_lock, flags);
+-		if (event->if_epoch + !event->if_epoch_bound !=
+-		    (u32)atomic_read(&drvr->if_event_epoch[bss])) {
+-			spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++		ifp = brcmf_fweh_borrow_if(drvr, event, bss, &ndev);
++		if (!ifp)
+ 			goto event_free;
+-		}
+-		ifp = smp_load_acquire(&drvr->iflist[bss]);
+-		spin_unlock_irqrestore(&drvr->if_event_lock, flags);
+ 		err = brcmf_fweh_call_event_handler(drvr, ifp, event->code,
+ 						    &emsg, event->data);
++		if (ndev)
++			dev_put(ndev);
+ 		if (err) {
+ 			bphy_err(drvr, "event handler failed (%d)\n",
+ 				 event->code);
