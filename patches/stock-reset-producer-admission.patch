@@ -1,0 +1,195 @@
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -186,6 +186,9 @@
+ 	struct work_struct bus_reset;
+ 	bool reset_ready;
+ 	bool reset_pm_paused; /* protected by bus_reset_lock */
++	bool reset_dumping;
++	bool reset_deferred;
++	struct dentry *reset_debugfs;
+ 
+ 	const struct brcmf_bus_ops *ops;
+ 	struct brcmf_bus_msgbuf *msgbuf;
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1234,11 +1234,26 @@
+  * teardown. Work belongs to the transport allocation, not the wiphy.
+  * The removal path closes admission before draining outside the lock.
+  */
++static bool brcmf_bus_reset_admitted(struct brcmf_bus *bus_if)
++{
++	return !bus_if->removing && !bus_if->reset_pm_paused &&
++	       bus_if->reset_ready;
++}
++
++static void brcmf_bus_schedule_reset_locked(struct brcmf_bus *bus_if)
++{
++	if (!brcmf_bus_reset_admitted(bus_if))
++		return;
++	if (bus_if->reset_dumping)
++		bus_if->reset_deferred = true;
++	else
++		schedule_work(&bus_if->bus_reset);
++}
++
+ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (!bus_if->removing && !bus_if->reset_pm_paused && bus_if->reset_ready)
+-		schedule_work(&bus_if->bus_reset);
++	brcmf_bus_schedule_reset_locked(bus_if);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+@@ -1247,6 +1262,7 @@
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->removing = true;
++	bus_if->reset_deferred = false;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+@@ -1274,7 +1290,8 @@
+ 
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	if (!bus_if->removing && !bus_if->reset_pm_paused &&
+-	    bus_if->reset_ready && !work_busy(&bus_if->bus_reset)) {
++	    bus_if->reset_ready && !bus_if->reset_dumping &&
++	    !work_busy(&bus_if->bus_reset)) {
+ 		WRITE_ONCE(bus_if->reset_pm_paused, true);
+ 		ret = 0;
+ 	}
+@@ -1295,7 +1312,12 @@
+                                                bus_reset);
+ 
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (bus_if->removing || bus_if->reset_pm_paused || !bus_if->reset_ready) {
++	if (!brcmf_bus_reset_admitted(bus_if)) {
++		mutex_unlock(&bus_if->bus_reset_lock);
++		return;
++	}
++	if (bus_if->reset_dumping) {
++		bus_if->reset_deferred = true;
+ 		mutex_unlock(&bus_if->bus_reset_lock);
+ 		return;
+ 	}
+@@ -1315,7 +1337,7 @@
+ static ssize_t bus_reset_write(struct file *file, const char __user *user_buf,
+ 			       size_t count, loff_t *ppos)
+ {
+-	struct brcmf_pub *drvr = file->private_data;
++	struct brcmf_bus *bus_if = file->private_data;
+ 	u8 value;
+ 
+ 	if (kstrtou8_from_user(user_buf, count, 0, &value))
+@@ -1324,12 +1346,13 @@
+ 	if (value != 1)
+ 		return -EINVAL;
+ 
+-	brcmf_bus_schedule_reset(drvr->bus_if);
++	brcmf_bus_schedule_reset(bus_if);
+ 
+ 	return count;
+ }
+ 
+ static const struct file_operations bus_reset_fops = {
++	.owner	= THIS_MODULE,
+ 	.open	= simple_open,
+ 	.write	= bus_reset_write,
+ };
+@@ -1412,8 +1435,8 @@
+ 
+ 	/* populate debugfs */
+ 	brcmf_debugfs_add_entry(drvr, "revinfo", brcmf_revinfo_read);
+-	debugfs_create_file("reset", 0600, brcmf_debugfs_get_devdir(drvr), drvr,
+-			    &bus_reset_fops);
++	bus_if->reset_debugfs = debugfs_create_file("reset", 0600,
++			brcmf_debugfs_get_devdir(drvr), bus_if, &bus_reset_fops);
+ 	brcmf_feat_debugfs_create(drvr);
+ 	brcmf_proto_debugfs_create(drvr);
+ 	brcmf_bus_debugfs_create(bus_if);
+@@ -1550,34 +1573,48 @@
+ 		brcmf_fil_cmd_int_set(drvr->iflist[0], BRCMF_C_TERMINATED, 1);
+ }
+ 
+-void brcmf_dev_coredump(struct device *dev)
++/* The transport caller must keep bus_if alive. Serialize dump admission
++ * with reset/PM, but never hold bus_reset_lock across firmware I/O.
++ */
++static void brcmf_bus_coredump(struct brcmf_bus *bus_if, bool crash)
+ {
+-	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
++	if (!bus_if)
++		return;
++
++	mutex_lock(&bus_if->bus_reset_lock);
++	if (!brcmf_bus_reset_admitted(bus_if)) {
++		mutex_unlock(&bus_if->bus_reset_lock);
++		return;
++	}
++	if (bus_if->reset_dumping) {
++		if (crash)
++			bus_if->reset_deferred = true;
++		mutex_unlock(&bus_if->bus_reset_lock);
++		return;
++	}
++	bus_if->reset_dumping = true;
++	mutex_unlock(&bus_if->bus_reset_lock);
+ 
+ 	if (brcmf_debug_create_memdump(bus_if, NULL, 0) < 0)
+ 		brcmf_dbg(TRACE, "failed to create coredump\n");
++
++	mutex_lock(&bus_if->bus_reset_lock);
++	bus_if->reset_dumping = false;
++	if (crash || bus_if->reset_deferred)
++		brcmf_bus_schedule_reset_locked(bus_if);
++	bus_if->reset_deferred = false;
++	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+-void brcmf_fw_crashed(struct device *dev)
++void brcmf_dev_coredump(struct device *dev)
+ {
+-	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+-	struct brcmf_pub *drvr;
+-
+-	/* May fire before brcmf_attach() wires up drvr, or after removal
+-	 * has cleared it; guard the derefs below (and the arming gate in
+-	 * brcmf_bus_schedule_reset() already checks drvr/->removing).
+-	 */
+-	if (!bus_if)
+-		return;
+-	drvr = bus_if->drvr;
+-	if (!drvr)
+-		return;
+-
+-	bphy_err(drvr, "Firmware has halted or crashed\n");
+-
+-	brcmf_dev_coredump(dev);
++	brcmf_bus_coredump(dev_get_drvdata(dev), false);
++}
+ 
+-	brcmf_bus_schedule_reset(bus_if);
++void brcmf_fw_crashed(struct device *dev)
++{
++	dev_err(dev, "Firmware has halted or crashed\n");
++	brcmf_bus_coredump(dev_get_drvdata(dev), true);
+ }
+ 
+ void brcmf_detach(struct device *dev)
+@@ -1591,6 +1628,15 @@
+ 	if (drvr == NULL)
+ 		return;
+ 
++	mutex_lock(&bus_if->bus_reset_lock);
++	bus_if->reset_ready = false;
++	bus_if->reset_deferred = false;
++	mutex_unlock(&bus_if->bus_reset_lock);
++	/* debugfs_create_file uses the protected proxy; remove before
++	 * wiphy teardown so open reset files cannot call into a freed bus.
++	 */
++	debugfs_remove(bus_if->reset_debugfs);
++	bus_if->reset_debugfs = NULL;
+ 	brcmf_reg_close(drvr);
+ 	brcmf_btcoex_quiesce(drvr->config);
+ 	brcmf_scan_quiesce(drvr->config);
