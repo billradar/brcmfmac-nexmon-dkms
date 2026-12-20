@@ -1,0 +1,111 @@
+--- a/brcmfmac/btcoex.c
++++ b/brcmfmac/btcoex.c
+@@ -159,7 +159,9 @@
+ 	if (!ifp)
+ 		return false;
+ 
+-	if (trump_sco && !btci->saved_regs_part2) {
++	if (trump_sco) {
++		if (btci->saved_regs_part2)
++			return true;
+ 		/* this should reduce eSCO agressive
+ 		 * retransmit w/o breaking it
+ 		 */
+@@ -184,11 +186,15 @@
+ 			  btci->reg65, btci->reg71);
+ 
+ 		/* pacify the eSco   */
+-		brcmf_btcoex_params_write(ifp, 50, BRCMF_BT_DHCP_REG50);
+-		brcmf_btcoex_params_write(ifp, 51, BRCMF_BT_DHCP_REG51);
+-		brcmf_btcoex_params_write(ifp, 64, BRCMF_BT_DHCP_REG64);
+-		brcmf_btcoex_params_write(ifp, 65, BRCMF_BT_DHCP_REG65);
+-		brcmf_btcoex_params_write(ifp, 71, BRCMF_BT_DHCP_REG71);
++		/* Keep the saved values on error so the idle path can roll back
++		 * even a partially applied override.
++		 */
++		if (brcmf_btcoex_params_write(ifp, 50, BRCMF_BT_DHCP_REG50) ||
++		    brcmf_btcoex_params_write(ifp, 51, BRCMF_BT_DHCP_REG51) ||
++		    brcmf_btcoex_params_write(ifp, 64, BRCMF_BT_DHCP_REG64) ||
++		    brcmf_btcoex_params_write(ifp, 65, BRCMF_BT_DHCP_REG65) ||
++		    brcmf_btcoex_params_write(ifp, 71, BRCMF_BT_DHCP_REG71))
++			return false;
+ 
+ 	} else if (btci->saved_regs_part2) {
+ 		/* restore previously saved bt params */
+@@ -331,13 +337,19 @@
+ 
+ 	switch (btci->bt_state) {
+ 	case BRCMF_BT_DHCP_START:
++		if (btci->dhcp_done)
++			goto idle;
+ 		/* DHCP started provide OPPORTUNITY window
+ 		   to get DHCP address
+ 		*/
+ 		brcmf_dbg(INFO, "DHCP started\n");
+ 		btci->bt_state = BRCMF_BT_DHCP_OPPR_WIN;
+-		if (btci->timeout < BRCMF_BTCOEX_OPPR_WIN_TIME) {
+-			mod_timer(&btci->timer, btci->timer.expires);
++		if (btci->timeout <= BRCMF_BTCOEX_OPPR_WIN_TIME) {
++			/* Short sessions end at their requested deadline,
++			 * without entering the second priority window.
++			 */
++			btci->bt_state = BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT;
++			mod_timer(&btci->timer, jiffies + btci->timeout);
+ 		} else {
+ 			btci->timeout -= BRCMF_BTCOEX_OPPR_WIN_TIME;
+ 			mod_timer(&btci->timer,
+@@ -355,7 +367,8 @@
+ 		/* DHCP is not over yet, start lowering BT priority */
+ 		brcmf_dbg(INFO, "DHCP T1:%d expired\n",
+ 			  jiffies_to_msecs(BRCMF_BTCOEX_OPPR_WIN_TIME));
+-		brcmf_btcoex_boost_wifi(btci, true);
++		if (!brcmf_btcoex_boost_wifi(btci, true))
++			goto idle;
+ 
+ 		btci->bt_state = BRCMF_BT_DHCP_FLAG_FORCE_TIMEOUT;
+ 		mod_timer(&btci->timer, jiffies + btci->timeout);
+@@ -565,9 +578,16 @@
+ 	if (!btcmf_btcoex_save_part1(btci))
+ 		return -EIO;
+ 	/* set new regs values */
+-	brcmf_btcoex_params_write(ifp, 66, BRCMF_BT_DHCP_REG66);
+-	brcmf_btcoex_params_write(ifp, 41, BRCMF_BT_DHCP_REG41);
+-	brcmf_btcoex_params_write(ifp, 68, BRCMF_BT_DHCP_REG68);
++	if (brcmf_btcoex_params_write(ifp, 66, BRCMF_BT_DHCP_REG66) ||
++	    brcmf_btcoex_params_write(ifp, 41, BRCMF_BT_DHCP_REG41) ||
++	    brcmf_btcoex_params_write(ifp, 68, BRCMF_BT_DHCP_REG68)) {
++		/* Roll back before releasing the session owner. If rollback
++		 * fails, do not allow a later session to reuse dirty state.
++		 */
++		if (!brcmf_btcoex_restore_part1(btci))
++			WRITE_ONCE(btci->closing, true);
++		return -EIO;
++	}
+ 	btci->dhcp_done = false;
+ 	btci->bt_state = BRCMF_BT_DHCP_START;
+ 	schedule_work(&btci->work);
+@@ -583,18 +603,12 @@
+ 		brcmf_dbg(INFO, "disable BT DHCP Timer\n");
+ 		btci->timer_on = false;
+ 		timer_delete_sync(&btci->timer);
+-
+-		/* schedule worker if transition to IDLE is needed */
+-		if (btci->bt_state != BRCMF_BT_DHCP_IDLE) {
+-			brcmf_dbg(INFO, "bt_state:%d\n",
+-				  btci->bt_state);
+-			schedule_work(&btci->work);
+-		}
+-	} else {
+-		/* Restore original values */
+-		if (!brcmf_btcoex_restore_part1(btci))
+-			WRITE_ONCE(btci->closing, true);
+-	}
++	}
++	/* A stop can arrive before the START worker has armed a timer.
++	 * All active states finish through the same rollback/notify path.
++	 */
++	if (btci->bt_state != BRCMF_BT_DHCP_IDLE)
++		schedule_work(&btci->work);
+ }
+ 
+ /*
