@@ -1,0 +1,47 @@
+--- a/brcmfmac/sdio.c
++++ b/brcmfmac/sdio.c
+@@ -4361,6 +4361,8 @@
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_sdio_dev *sdiodev = bus_if->bus_priv.sdio;
+ 	struct sdio_func *func = sdiodev->func1;
++	struct device *f1 = &func->dev;
++	struct device *f2 = &sdiodev->func2->dev;
+ 	int ret;
+ 
+ 	brcmf_dbg(SDIO, "Enter\n");
+@@ -4395,8 +4397,35 @@
+ 	 * reset, and negative errno on failure. Do not wait for the rescan
+ 	 * from this worker: its remove callback waits for this work.
+ 	 */
++	/* In the matching MMC core the multi-function branch queues a
++	 * rescan, and normal detection releases the host before unbind.
++	 * A concurrent independent unbind can hold either device lock
++	 * while waiting for this work. Never wait for those locks.
++	 * Do not hold them across the transport teardown above.
++	 */
+ 	sdio_claim_host(func);
++	ret = -EBUSY;
++	if (!device_trylock(f1))
++		goto release_host;
++	if (!device_trylock(f2))
++		goto unlock_f1;
++
++	/* Both function bindings must still identify this transport.
++	 * Their remove callbacks cannot decrement the bound count while
++	 * these locks are held. Refuse the synchronous-reset branch.
++	 */
++	if (!f1->driver || f1->driver != f2->driver ||
++	    dev_get_drvdata(f1) != bus_if || dev_get_drvdata(f2) != bus_if ||
++	    atomic_read(&func->card->sdio_funcs_probed) <= 1) {
++		ret = -ENODEV;
++		goto unlock_f2;
++	}
+ 	ret = mmc_hw_reset(func->card);
++unlock_f2:
++	device_unlock(f2);
++unlock_f1:
++	device_unlock(f1);
++release_host:
+ 	sdio_release_host(func);
+ 
+ 	/* brcmf_detach already set BUS_DOWN before freeing the core.
