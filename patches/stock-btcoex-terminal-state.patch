@@ -1,0 +1,26 @@
+--- a/brcmfmac/btcoex.c
++++ b/brcmfmac/btcoex.c
+@@ -382,9 +382,9 @@
+ 	btci->timer_on = false;
+ 	if (!brcmf_btcoex_boost_wifi(btci, false))
+ 		WRITE_ONCE(btci->closing, true);
+-	cfg80211_crit_proto_stopped(&btci->vif->wdev, GFP_KERNEL);
+ 	if (!brcmf_btcoex_restore_part1(btci))
+ 		WRITE_ONCE(btci->closing, true);
++	cfg80211_crit_proto_stopped(&btci->vif->wdev, GFP_KERNEL);
+ 	btci->vif = NULL;
+ 	btci->bt_state = BRCMF_BT_DHCP_IDLE;
+ out:
+@@ -481,9 +481,12 @@
+ 	timer_shutdown_sync(&btci->timer);
+ 	cancel_work_sync(&btci->retire_work);
+ 	cancel_work_sync(&btci->work);
++	mutex_lock(&btci->admission_lock);
+ 	btci->timer_on = false;
++	btci->retiring = false;
+ 	btci->bt_state = BRCMF_BT_DHCP_IDLE;
+ 	btci->vif = NULL;
++	mutex_unlock(&btci->admission_lock);
+ 	mutex_unlock(&btci->quiesce_lock);
+ }
+ 
