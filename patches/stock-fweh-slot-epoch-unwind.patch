@@ -1,0 +1,141 @@
+--- a/brcmfmac/core.h
++++ b/brcmfmac/core.h
+@@ -116,6 +116,7 @@
+ 	struct mac_address addresses[BRCMF_MAX_IFS];
+ 
+ 	struct brcmf_if *iflist[BRCMF_MAX_IFS];
++	atomic_t if_event_epoch[BRCMF_MAX_IFS];
+ 	s32 if2bss[BRCMF_MAX_IFS];
+ 	struct brcmf_if *mon_if;
+ 
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -123,6 +123,7 @@
+ 	if (idx >= 0 && idx < BRCMF_MAX_IFS &&
+ 	    READ_ONCE(drvr->if2bss[idx]) == bss)
+ 		WRITE_ONCE(drvr->if2bss[idx], BRCMF_BSSIDX_INVALID);
++	atomic_inc(&drvr->if_event_epoch[bss]);
+ 	WRITE_ONCE(drvr->iflist[bss], NULL);
+ 	if (drvr->bus_if->proto_type == BRCMF_PROTO_BCDC)
+ 		synchronize_rcu();
+@@ -975,6 +976,7 @@
+ 		memcpy(ifp->mac_addr, mac_addr, ETH_ALEN);
+ 
+ 	/* Publish only after all lookup-visible fields are initialized. */
++	atomic_inc(&drvr->if_event_epoch[bsscfgidx]);
+ 	smp_store_release(&drvr->iflist[bsscfgidx], ifp);
+ 	if (ifp->ndev &&
+ 	    READ_ONCE(drvr->if2bss[ifidx]) == BRCMF_BSSIDX_INVALID)
+@@ -1466,6 +1468,7 @@
+ 	struct wiphy *wiphy;
+ 	struct cfg80211_ops *ops;
+ 	struct brcmf_pub *drvr = NULL;
++	int i;
+ 
+ 	brcmf_dbg(TRACE, "Enter\n");
+ 
+@@ -1481,6 +1484,8 @@
+ 
+ 	set_wiphy_dev(wiphy, dev);
+ 	drvr = wiphy_priv(wiphy);
++	for (i = 0; i < BRCMF_MAX_IFS; i++)
++		atomic_set(&drvr->if_event_epoch[i], 0);
+ 	mutex_init(&drvr->reg_lock);
+ 	drvr->reg_closed = false;
+ 	drvr->wiphy = wiphy;
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -34,6 +34,8 @@
+ 	u8 ifaddr[ETH_ALEN];
+ 	struct brcmf_event_msg_be emsg;
+ 	u32 datalen;
++	u32 if_epoch;
++	bool if_epoch_bound;
+ 	u8 data[] __counted_by(datalen);
+ };
+ 
+@@ -287,6 +289,7 @@
+ 
+ 	while ((event = brcmf_fweh_dequeue_event(fweh))) {
+ 		enum brcmf_fweh_event_code code;
++		u8 bss;
+ 
+ 		brcmf_fweh_map_fwevt_code(fweh, event->code, &code);
+ 		brcmf_dbg(EVENT, "event %s (%u:%u) ifidx %u bsscfg %u addr %pM\n",
+@@ -326,10 +329,15 @@
+ 			goto event_free;
+ 		}
+ 
+-		if (event->code == BRCMF_E_TDLS_PEER_EVENT)
+-			ifp = drvr->iflist[0];
+-		else
+-			ifp = drvr->iflist[emsg.bsscfgidx];
++		bss = event->code == BRCMF_E_TDLS_PEER_EVENT ? 0 : emsg.bsscfgidx;
++		/* Reject queued events bound to an earlier published slot.
++		 * An unbound event may follow an IF_ADD still in the queue.
++		 * This does not pin a sleeping handler after dispatch.
++		 */
++		if (event->if_epoch_bound &&
++		    event->if_epoch != (u32)atomic_read(&drvr->if_event_epoch[bss]))
++			goto event_free;
++		ifp = smp_load_acquire(&drvr->iflist[bss]);
+ 		err = brcmf_fweh_call_event_handler(drvr, ifp, event->code,
+ 						    &emsg, event->data);
+ 		if (err) {
+@@ -546,6 +554,7 @@
+ 	struct brcmf_fweh_queue_item *event;
+ 	void *data;
+ 	u32 datalen;
++	u8 bss;
+ 
+ 	if (!fweh || packet_len < sizeof(*event_packet))
+ 		return;
+@@ -572,6 +581,11 @@
+ 	event->code = fwevt_idx;
+ 	event->datalen = datalen;
+ 	event->ifidx = event_packet->msg.ifidx;
++	bss = fwevt_idx == BRCMF_E_TDLS_PEER_EVENT ? 0 : event_packet->msg.bsscfgidx;
++	if (fwevt_idx != BRCMF_E_IF && bss < BRCMF_MAX_IFS) {
++		event->if_epoch = (u32)atomic_read(&drvr->if_event_epoch[bss]);
++		event->if_epoch_bound = !!READ_ONCE(drvr->iflist[bss]);
++	}
+ 
+ 	/* use memcpy to get aligned event message */
+ 	memcpy(&event->emsg, &event_packet->msg, sizeof(event->emsg));
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -8885,6 +8885,7 @@
+ 	err = brcmf_btcoex_attach(cfg);
+ 	if (err) {
+ 		bphy_err(drvr, "BT-coex initialisation failed (%d)\n", err);
++		brcmf_fweh_quiesce(drvr);
+ 		brcmf_p2p_detach(&cfg->p2p);
+ 		goto wiphy_unreg_out;
+ 	}
+@@ -8892,6 +8893,7 @@
+ 	if (err) {
+ 		bphy_err(drvr, "PNO initialisation failed (%d)\n", err);
+ 		brcmf_btcoex_quiesce(cfg);
++		brcmf_fweh_quiesce(drvr);
+ 		brcmf_p2p_detach(&cfg->p2p);
+ 		goto wiphy_unreg_out;
+ 	}
+@@ -8927,6 +8929,7 @@
+ 	return cfg;
+ 
+ detach:
++	brcmf_fweh_quiesce(drvr);
+ 	brcmf_btcoex_quiesce(cfg);
+ 	brcmf_p2p_detach(&cfg->p2p);
+ wiphy_unreg_out:
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2437,6 +2437,8 @@
+ 
+ 	brcmf_dbg(INFO, "P2P: device interface removed\n");
+ 	vif = ifp->vif;
++	if (!vif)
++		return;
+ 	cfg = wdev_to_cfg(&vif->wdev);
+ 	cfg->p2p.bss_idx[P2PAPI_BSSCFG_DEVICE].vif = NULL;
+ 	if (!locked) {
