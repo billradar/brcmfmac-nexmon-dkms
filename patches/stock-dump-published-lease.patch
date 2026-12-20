@@ -1,0 +1,166 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1246,6 +1246,12 @@
+  * teardown. Work belongs to the transport allocation, not the wiphy.
+  * The removal path closes admission before draining outside the lock.
+  */
++/* Dump callers borrow only published buses; registry lock precedes reset lock.
++ * No firmware I/O, device-core callback or completion wait under registry lock.
++ */
++static DEFINE_MUTEX(brcmf_dump_registry_lock);
++static LIST_HEAD(brcmf_dump_registry);
++
+ static bool brcmf_bus_reset_admitted(struct brcmf_bus *bus_if)
+ {
+ 	return !bus_if->removing && !bus_if->reset_pm_paused &&
+@@ -1276,10 +1282,13 @@
+ /* Close reset admission before waiting for the SDIO DPC producer. */
+ void brcmf_bus_close_reset_admission(struct brcmf_bus *bus_if)
+ {
++	mutex_lock(&brcmf_dump_registry_lock);
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->removing = true;
+ 	bus_if->reset_deferred = false;
++	list_del_init(&bus_if->reset_dump_node);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
+ }
+ 
+ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if)
+@@ -1356,6 +1365,7 @@
+ {
+ 	mutex_init(&bus_if->bus_reset_lock);
+ 	init_completion(&bus_if->reset_dump_done);
++	INIT_LIST_HEAD(&bus_if->reset_dump_node);
+ 	complete_all(&bus_if->reset_dump_done);
+ 	INIT_WORK(&bus_if->bus_reset, brcmf_core_bus_reset);
+ 	bus_if->reset_inflight = false;
+@@ -1457,9 +1467,15 @@
+ #endif
+ #endif /* CONFIG_INET */
+ 
++	mutex_lock(&brcmf_dump_registry_lock);
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	bus_if->reset_ready = true;
++	if (!bus_if->removing) {
++		bus_if->reset_ready = true;
++		if (list_empty(&bus_if->reset_dump_node))
++			list_add_tail(&bus_if->reset_dump_node, &brcmf_dump_registry);
++	}
+ 	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
+ 
+ 	/* populate debugfs */
+ 	brcmf_debugfs_add_entry(drvr, "revinfo", brcmf_revinfo_read);
+@@ -1605,28 +1621,34 @@
+ 		brcmf_fil_cmd_int_set(drvr->iflist[0], BRCMF_C_TERMINATED, 1);
+ }
+ 
+-/* The transport caller must keep bus_if alive. Serialize dump admission
+- * with reset/PM, but never hold bus_reset_lock across firmware I/O.
++/* Registry membership pins acquisition until admitted dump completion.
++ * The caller must still own its device and transport callback context.
+  */
+-static void brcmf_bus_coredump(struct brcmf_bus *bus_if, bool crash)
+-{
+-	if (!bus_if)
+-		return;
+-
++static void brcmf_bus_coredump(struct device *dev, bool crash)
++{
++	struct brcmf_bus *bus_if;
++
++	mutex_lock(&brcmf_dump_registry_lock);
++	list_for_each_entry(bus_if, &brcmf_dump_registry, reset_dump_node) {
++		if (bus_if->dev == dev)
++			goto found;
++	}
++	mutex_unlock(&brcmf_dump_registry_lock);
++	return;
++
++found:
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (!brcmf_bus_reset_admitted(bus_if)) {
+-		mutex_unlock(&bus_if->bus_reset_lock);
+-		return;
+-	}
++	if (!brcmf_bus_reset_admitted(bus_if))
++		goto reject;
+ 	if (bus_if->reset_dumping) {
+ 		if (crash)
+ 			bus_if->reset_deferred = true;
+-		mutex_unlock(&bus_if->bus_reset_lock);
+-		return;
++		goto reject;
+ 	}
+ 	reinit_completion(&bus_if->reset_dump_done);
+ 	bus_if->reset_dumping = true;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
+ 
+ 	if (brcmf_debug_create_memdump(bus_if, NULL, 0) < 0)
+ 		brcmf_dbg(TRACE, "failed to create coredump\n");
+@@ -1638,17 +1660,22 @@
+ 	bus_if->reset_deferred = false;
+ 	complete_all(&bus_if->reset_dump_done);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
++	return;
++
++reject:
++	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
+ }
+ 
+ void brcmf_dev_coredump(struct device *dev)
+ {
+-	brcmf_bus_coredump(dev_get_drvdata(dev), false);
++	brcmf_bus_coredump(dev, false);
+ }
+ 
+ void brcmf_fw_crashed(struct device *dev)
+ {
+ 	dev_err(dev, "Firmware has halted or crashed\n");
+-	brcmf_bus_coredump(dev_get_drvdata(dev), true);
++	brcmf_bus_coredump(dev, true);
+ }
+ 
+ void brcmf_detach(struct device *dev)
+@@ -1662,10 +1689,13 @@
+ 	if (drvr == NULL)
+ 		return;
+ 
++	mutex_lock(&brcmf_dump_registry_lock);
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->reset_ready = false;
+ 	bus_if->reset_deferred = false;
++	list_del_init(&bus_if->reset_dump_node);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
+ 	wait_for_completion(&bus_if->reset_dump_done);
+ 	/* Join the completing caller's final unlock before freeing bus_if. */
+ 	mutex_lock(&bus_if->bus_reset_lock);
+@@ -1743,8 +1773,14 @@
+ 	if (!drvr)
+ 		return;
+ 
++	mutex_lock(&brcmf_dump_registry_lock);
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->reset_ready = false;
++	list_del_init(&bus_if->reset_dump_node);
++	mutex_unlock(&bus_if->bus_reset_lock);
++	mutex_unlock(&brcmf_dump_registry_lock);
++	wait_for_completion(&bus_if->reset_dump_done);
++	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->drvr = NULL;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -190,6 +190,7 @@
+ 	bool reset_pm_paused; /* protected by bus_reset_lock */
+ 	bool reset_dumping;
+ 	struct completion reset_dump_done;
++	struct list_head reset_dump_node;
+ 	bool reset_deferred;
+ 	struct dentry *reset_debugfs;
+ 
