@@ -1,0 +1,84 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1256,10 +1256,14 @@
+ {
+ 	if (!brcmf_bus_reset_admitted(bus_if))
+ 		return;
+-	if (bus_if->reset_dumping)
++	if (bus_if->reset_dumping) {
+ 		bus_if->reset_deferred = true;
+-	else
+-		schedule_work(&bus_if->bus_reset);
++		return;
++	}
++	if (bus_if->reset_inflight)
++		return;
++	bus_if->reset_inflight = true;
++	schedule_work(&bus_if->bus_reset);
+ }
+ 
+ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+@@ -1282,6 +1286,9 @@
+ {
+ 	brcmf_bus_close_reset_admission(bus_if);
+ 	cancel_work_sync(&bus_if->bus_reset);
++	mutex_lock(&bus_if->bus_reset_lock);
++	bus_if->reset_inflight = false;
++	mutex_unlock(&bus_if->bus_reset_lock);
+ 	/* Admission is closed: wait outside bus_reset_lock for admitted I/O. */
+ 	wait_for_completion(&bus_if->reset_dump_done);
+ 	/* Join the completing caller's final unlock before freeing bus_if. */
+@@ -1308,7 +1315,7 @@
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	if (!bus_if->removing && !bus_if->reset_pm_paused &&
+ 	    bus_if->reset_ready && !bus_if->reset_dumping &&
+-	    !work_busy(&bus_if->bus_reset)) {
++	    !bus_if->reset_inflight) {
+ 		WRITE_ONCE(bus_if->reset_pm_paused, true);
+ 		ret = 0;
+ 	}
+@@ -1329,19 +1336,20 @@
+                                                bus_reset);
+ 
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (!brcmf_bus_reset_admitted(bus_if)) {
+-		mutex_unlock(&bus_if->bus_reset_lock);
+-		return;
+-	}
++	if (!brcmf_bus_reset_admitted(bus_if))
++		goto done;
+ 	if (bus_if->reset_dumping) {
+ 		bus_if->reset_deferred = true;
+-		mutex_unlock(&bus_if->bus_reset_lock);
+-		return;
++		goto done;
+ 	}
+ 	/* At most one reset per successful bus start. */
+ 	bus_if->reset_ready = false;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 	brcmf_bus_reset(bus_if);
++	mutex_lock(&bus_if->bus_reset_lock);
++done:
++	bus_if->reset_inflight = false;
++	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+ void brcmf_bus_reset_init(struct brcmf_bus *bus_if)
+@@ -1350,6 +1358,7 @@
+ 	init_completion(&bus_if->reset_dump_done);
+ 	complete_all(&bus_if->reset_dump_done);
+ 	INIT_WORK(&bus_if->bus_reset, brcmf_core_bus_reset);
++	bus_if->reset_inflight = false;
+ 	bus_if->reset_ready = false;
+ }
+ 
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -186,6 +186,7 @@
+ 	struct mutex bus_reset_lock;
+ 	struct work_struct bus_reset;
+ 	bool reset_ready;
++	bool reset_inflight; /* queued or running; bus_reset_lock */
+ 	bool reset_pm_paused; /* protected by bus_reset_lock */
+ 	bool reset_dumping;
+ 	struct completion reset_dump_done;
