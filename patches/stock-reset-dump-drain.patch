@@ -1,0 +1,68 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1272,6 +1272,11 @@
+ {
+ 	brcmf_bus_close_reset_admission(bus_if);
+ 	cancel_work_sync(&bus_if->bus_reset);
++	/* Admission is closed: wait outside bus_reset_lock for admitted I/O. */
++	wait_for_completion(&bus_if->reset_dump_done);
++	/* Join the completing caller's final unlock before freeing bus_if. */
++	mutex_lock(&bus_if->bus_reset_lock);
++	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+ void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if)
+@@ -1332,6 +1337,8 @@
+ void brcmf_bus_reset_init(struct brcmf_bus *bus_if)
+ {
+ 	mutex_init(&bus_if->bus_reset_lock);
++	init_completion(&bus_if->reset_dump_done);
++	complete_all(&bus_if->reset_dump_done);
+ 	INIT_WORK(&bus_if->bus_reset, brcmf_core_bus_reset);
+ 	bus_if->reset_ready = false;
+ }
+@@ -1597,6 +1604,7 @@
+ 		mutex_unlock(&bus_if->bus_reset_lock);
+ 		return;
+ 	}
++	reinit_completion(&bus_if->reset_dump_done);
+ 	bus_if->reset_dumping = true;
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 
+@@ -1608,6 +1616,7 @@
+ 	if (crash || bus_if->reset_deferred)
+ 		brcmf_bus_schedule_reset_locked(bus_if);
+ 	bus_if->reset_deferred = false;
++	complete_all(&bus_if->reset_dump_done);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
+@@ -1636,6 +1645,10 @@
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	bus_if->reset_ready = false;
+ 	bus_if->reset_deferred = false;
++	mutex_unlock(&bus_if->bus_reset_lock);
++	wait_for_completion(&bus_if->reset_dump_done);
++	/* Join the completing caller's final unlock before freeing bus_if. */
++	mutex_lock(&bus_if->bus_reset_lock);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 	/* debugfs_create_file uses the protected proxy; remove before
+ 	 * wiphy teardown so open reset files cannot call into a freed bus.
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -10,6 +10,7 @@
+ #include <linux/firmware.h>
+ #include <linux/device.h>
+ #include <linux/mutex.h>
++#include <linux/completion.h>
+ #include <linux/workqueue.h>
+ #include "debug.h"
+ 
+@@ -187,6 +188,7 @@
+ 	bool reset_ready;
+ 	bool reset_pm_paused; /* protected by bus_reset_lock */
+ 	bool reset_dumping;
++	struct completion reset_dump_done;
+ 	bool reset_deferred;
+ 	struct dentry *reset_debugfs;
+ 
