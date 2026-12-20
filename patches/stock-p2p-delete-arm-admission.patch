@@ -1,0 +1,28 @@
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2375,14 +2375,16 @@
+ 	vif = container_of(wdev, struct brcmf_cfg80211_vif, wdev);
+ 
+ 	iftype = vif->wdev.iftype;
+-	brcmf_cfg80211_arm_vif_event(cfg, vif);
++	/* Arm only paths that actually start a delete transaction. */
+ 	switch (iftype) {
+ 	case NL80211_IFTYPE_P2P_CLIENT:
++		brcmf_cfg80211_arm_vif_event(cfg, vif);
+ 		if (test_bit(BRCMF_VIF_STATUS_DISCONNECTING, &vif->sme_state))
+ 			wait_for_disable = true;
+ 		break;
+ 
+ 	case NL80211_IFTYPE_P2P_GO:
++		brcmf_cfg80211_arm_vif_event(cfg, vif);
+ 		if (!brcmf_p2p_disable_p2p_if(vif))
+ 			wait_for_disable = true;
+ 		break;
+@@ -2390,6 +2392,7 @@
+ 	case NL80211_IFTYPE_P2P_DEVICE:
+ 		if (!p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
+ 			return 0;
++		brcmf_cfg80211_arm_vif_event(cfg, vif);
+ 		brcmf_p2p_cancel_remain_on_channel(vif->ifp);
+ 		brcmf_p2p_deinit_discovery(p2p);
+ 		break;
