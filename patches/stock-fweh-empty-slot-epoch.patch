@@ -1,0 +1,20 @@
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -331,13 +331,13 @@
+ 		}
+ 
+ 		bss = event->code == BRCMF_E_TDLS_PEER_EVENT ? 0 : emsg.bsscfgidx;
+-		/* Reject queued events bound to an earlier published slot.
+-		 * An unbound event may follow an IF_ADD still in the queue.
++		/* Events queued in an empty slot may follow the next IF_ADD,
++		 * but cannot be rebound to arbitrary subsequent publications.
+ 		 * This does not pin a sleeping handler after dispatch.
+ 		 */
+ 		spin_lock_irqsave(&drvr->if_event_lock, flags);
+-		if (event->if_epoch_bound &&
+-		    event->if_epoch != (u32)atomic_read(&drvr->if_event_epoch[bss])) {
++		if (event->if_epoch + !event->if_epoch_bound !=
++		    (u32)atomic_read(&drvr->if_event_epoch[bss])) {
+ 			spin_unlock_irqrestore(&drvr->if_event_lock, flags);
+ 			goto event_free;
+ 		}
