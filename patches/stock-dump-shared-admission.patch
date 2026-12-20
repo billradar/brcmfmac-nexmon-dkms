@@ -1,0 +1,119 @@
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -191,6 +191,7 @@
+ 	bool reset_dumping;
+ 	struct completion reset_dump_done;
+ 	struct list_head reset_dump_node;
++	struct device *reset_dump_alias; /* optional SDIO F2 identity */
+ 	bool reset_deferred;
+ 	struct dentry *reset_debugfs;
+ 
+--- a/brcmfmac/bcmsdh.c
++++ b/brcmfmac/bcmsdh.c
+@@ -1090,6 +1090,7 @@
+ 	dev_set_drvdata(&func->dev, bus_if);
+ 	dev_set_drvdata(&sdiodev->func1->dev, bus_if);
+ 	sdiodev->dev = &sdiodev->func1->dev;
++	bus_if->reset_dump_alias = &func->dev;
+ 
+ 	brcmf_sdiod_acpi_save_power_manageable(sdiodev);
+ 	brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1047,6 +1047,10 @@
+ 	brcmf_del_if(ifp, locked);
+ }
+ 
++static int brcmf_bus_coredump(struct device *dev,
++			     struct brcmf_bus *expected_bus, bool crash,
++			     const void *data, size_t len);
++
+ static int brcmf_psm_watchdog_notify(struct brcmf_if *ifp,
+ 				     const struct brcmf_event_msg *evtmsg,
+ 				     void *data)
+@@ -1058,8 +1062,11 @@
+ 
+ 	bphy_err(drvr, "PSM's watchdog has fired!\n");
+ 
+-	err = brcmf_debug_create_memdump(ifp->drvr->bus_if, data,
+-					 evtmsg->datalen);
++	/* Preserve the watchdog payload, but share reset/dump admission.
++	 * The event worker must still own its ifp and drvr context.
++	 */
++	err = brcmf_bus_coredump(drvr->bus_if->dev, drvr->bus_if, false,
++				data, evtmsg->datalen);
+ 	if (err)
+ 		bphy_err(drvr, "Failed to get memory dump, %d\n", err);
+ 
+@@ -1624,23 +1631,31 @@
+ /* Registry membership pins acquisition until admitted dump completion.
+  * The caller must still own its device and transport callback context.
+  */
+-static void brcmf_bus_coredump(struct device *dev, bool crash)
++static int brcmf_bus_coredump(struct device *dev,
++			     struct brcmf_bus *expected_bus, bool crash,
++			     const void *data, size_t len)
+ {
+ 	struct brcmf_bus *bus_if;
++	int err = -ESHUTDOWN;
++
++	if (!dev)
++		return -ENODEV;
+ 
+ 	mutex_lock(&brcmf_dump_registry_lock);
+ 	list_for_each_entry(bus_if, &brcmf_dump_registry, reset_dump_node) {
+-		if (bus_if->dev == dev)
++		if ((bus_if->dev == dev || bus_if->reset_dump_alias == dev) &&
++		    (!expected_bus || expected_bus == bus_if))
+ 			goto found;
+ 	}
+ 	mutex_unlock(&brcmf_dump_registry_lock);
+-	return;
++	return -ENODEV;
+ 
+ found:
+ 	mutex_lock(&bus_if->bus_reset_lock);
+ 	if (!brcmf_bus_reset_admitted(bus_if))
+ 		goto reject;
+ 	if (bus_if->reset_dumping) {
++		err = -EBUSY;
+ 		if (crash)
+ 			bus_if->reset_deferred = true;
+ 		goto reject;
+@@ -1650,7 +1665,8 @@
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 	mutex_unlock(&brcmf_dump_registry_lock);
+ 
+-	if (brcmf_debug_create_memdump(bus_if, NULL, 0) < 0)
++	err = brcmf_debug_create_memdump(bus_if, data, len);
++	if (err < 0)
+ 		brcmf_dbg(TRACE, "failed to create coredump\n");
+ 
+ 	mutex_lock(&bus_if->bus_reset_lock);
+@@ -1660,22 +1676,23 @@
+ 	bus_if->reset_deferred = false;
+ 	complete_all(&bus_if->reset_dump_done);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+-	return;
++	return err;
+ 
+ reject:
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ 	mutex_unlock(&brcmf_dump_registry_lock);
++	return err;
+ }
+ 
+ void brcmf_dev_coredump(struct device *dev)
+ {
+-	brcmf_bus_coredump(dev, false);
++	brcmf_bus_coredump(dev, NULL, false, NULL, 0);
+ }
+ 
+ void brcmf_fw_crashed(struct device *dev)
+ {
+ 	dev_err(dev, "Firmware has halted or crashed\n");
+-	brcmf_bus_coredump(dev, true);
++	brcmf_bus_coredump(dev, NULL, true, NULL, 0);
+ }
+ 
+ void brcmf_detach(struct device *dev)
