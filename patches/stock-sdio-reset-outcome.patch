@@ -1,0 +1,112 @@
+--- a/brcmfmac/bcmsdh.c
++++ b/brcmfmac/bcmsdh.c
+@@ -1128,17 +1128,21 @@
+ 		brcmf_bus_cancel_reset_work(bus_if);
+ 		sdiodev = bus_if->bus_priv.sdio;
+ 
+-		/* start by unregistering irqs */
+-		brcmf_sdiod_intr_unregister(sdiodev);
++		/* A rescan after reset can arrive with transport resources
++		 * already destroyed. Drain the reset worker above before
++		 * inspecting its completed-teardown marker.
++		 */
++		if (!sdiodev->reset_transport_removed)
++			brcmf_sdiod_intr_unregister(sdiodev);
+ 
+ 		if (func->num != 1)
+ 			return;
+ 
+-		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
+-		brcmf_sdio_disable_datawork(sdiodev->bus);
+-
+-		/* only proceed with rest of cleanup if func 1 */
+-		brcmf_sdiod_remove(sdiodev);
++		if (!sdiodev->reset_transport_removed) {
++			brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
++			brcmf_sdio_disable_datawork(sdiodev->bus);
++			brcmf_sdiod_remove(sdiodev);
++		}
+ 
+ 		dev_set_drvdata(&sdiodev->func1->dev, NULL);
+ 		dev_set_drvdata(&sdiodev->func2->dev, NULL);
+--- a/brcmfmac/sdio.c
++++ b/brcmfmac/sdio.c
+@@ -4360,21 +4360,57 @@
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+ 	struct brcmf_sdio_dev *sdiodev = bus_if->bus_priv.sdio;
++	struct sdio_func *func = sdiodev->func1;
++	int ret;
+ 
+ 	brcmf_dbg(SDIO, "Enter\n");
+ 
+-	/* start by unregistering irqs */
++	/* A synchronous MMC reset does not reprobe the function drivers.
++	 * Do not intentionally destroy the transport in that case. The
++	 * count is advisory: the actual reset result remains authoritative.
++	 */
++	if (atomic_read(&func->card->sdio_funcs_probed) <= 1) {
++		brcmf_err("SDIO reset requires multiple probed functions\n");
++		/* No teardown ran: retain normal PM/reset admission unless
++		 * a terminal remove has already closed it.
++		 */
++		mutex_lock(&bus_if->bus_reset_lock);
++		if (!bus_if->removing)
++			bus_if->reset_ready = true;
++		mutex_unlock(&bus_if->bus_reset_lock);
++		return -EOPNOTSUPP;
++	}
++
+ 	brcmf_sdiod_intr_unregister(sdiodev);
+-
+-	brcmf_sdiod_remove(sdiodev);
+-
+-	/* reset the adapter */
+-	sdio_claim_host(sdiodev->func1);
+-	mmc_hw_reset(sdiodev->func1->card);
+-	sdio_release_host(sdiodev->func1);
+-
+-	brcmf_bus_change_state(sdiodev->bus_if, BRCMF_BUS_DOWN);
+-	return 0;
++	ret = brcmf_sdiod_remove(sdiodev);
++	if (ret)
++		return ret;
++
++	/* The remove callback drains this worker before accessing the
++	 * transport. It must not tear down the same transport a second time.
++	 */
++	sdiodev->reset_transport_removed = true;
++
++	/* mmc_hw_reset returns 1 for asynchronous rescan, 0 for synchronous
++	 * reset, and negative errno on failure. Do not wait for the rescan
++	 * from this worker: its remove callback waits for this work.
++	 */
++	sdio_claim_host(func);
++	ret = mmc_hw_reset(func->card);
++	sdio_release_host(func);
++
++	/* brcmf_detach already set BUS_DOWN before freeing the core.
++	 * No post-reset driver-state access or recovery claim here.
++	 */
++	if (ret < 0)
++		brcmf_err("SDIO reset failed: %d; transport remains detached\n", ret);
++	else if (ret == 0) {
++		brcmf_err("SDIO reset synchronous; transport requires reprobe\n");
++		return -EIO;
++	} else
++		brcmf_dbg(SDIO, "SDIO reset scheduled; awaiting reprobe\n");
++
++	return ret;
+ }
+ 
+ static void brcmf_sdio_bus_remove(struct device *dev)
+--- a/brcmfmac/sdio.h
++++ b/brcmfmac/sdio.h
+@@ -205,6 +205,7 @@
+ 	struct brcmf_mp_device *settings;
+ 	bool oob_irq_requested;
+ 	bool sd_irq_requested;
++	bool reset_transport_removed; /* reset work completed transport teardown */
+ 	bool irq_en;			/* irq enable flags */
+ 	spinlock_t irq_en_lock;
+ 	bool sg_support;
