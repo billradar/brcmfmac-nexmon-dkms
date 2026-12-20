@@ -1,0 +1,181 @@
+--- a/brcmfmac/btcoex.c
++++ b/brcmfmac/btcoex.c
+@@ -4,6 +4,8 @@
+  */
+ #include <linux/slab.h>
+ #include <linux/mutex.h>
++#include <linux/refcount.h>
++#include <linux/completion.h>
+ #include <linux/netdevice.h>
+ #include <net/cfg80211.h>
+ 
+@@ -80,6 +82,9 @@
+ struct brcmf_btcoex_info {
+ 	struct brcmf_cfg80211_vif *vif;
+ 	struct mutex admission_lock;
++	struct mutex quiesce_lock;
++	refcount_t refs;
++	struct completion refs_done;
+ 	bool closing;
+ 	bool retiring;
+ 	struct work_struct retire_work;
+@@ -418,6 +423,9 @@
+ 	btci->bt_state = BRCMF_BT_DHCP_IDLE;
+ 	btci->vif = NULL;
+ 	mutex_init(&btci->admission_lock);
++	mutex_init(&btci->quiesce_lock);
++	refcount_set(&btci->refs, 1);
++	init_completion(&btci->refs_done);
+ 	btci->closing = false;
+ 	btci->retiring = false;
+ 
+@@ -432,21 +440,40 @@
+ 	INIT_WORK(&btci->work, brcmf_btcoex_handler);
+ 	INIT_WORK(&btci->retire_work, brcmf_btcoex_retire_worker);
+ 
++	mutex_lock(&cfg->btcoex_owner_lock);
+ 	cfg->btcoex = btci;
++	mutex_unlock(&cfg->btcoex_owner_lock);
+ 	return 0;
++}
++
++/* Caller must independently keep cfg alive until the borrow is released. */
++static struct brcmf_btcoex_info *brcmf_btcoex_get(struct brcmf_cfg80211_info *cfg)
++{
++	struct brcmf_btcoex_info *btci;
++
++	if (!cfg)
++		return NULL;
++	mutex_lock(&cfg->btcoex_owner_lock);
++	btci = cfg->btcoex;
++	if (btci)
++		refcount_inc(&btci->refs);
++	mutex_unlock(&cfg->btcoex_owner_lock);
++	return btci;
++}
++
++static void brcmf_btcoex_put(struct brcmf_btcoex_info *btci)
++{
++	if (refcount_dec_and_test(&btci->refs))
++		complete(&btci->refs_done);
+ }
+ 
+ /* Terminal shutdown: the caller must still own the cfg and interfaces.
+  * Do not hold admission_lock while draining a work item or timer.
+  * No firmware restoration is attempted once terminal shutdown begins.
+  */
+-void brcmf_btcoex_quiesce(struct brcmf_cfg80211_info *cfg)
+-{
+-	struct brcmf_btcoex_info *btci;
+-
+-	if (!cfg || !cfg->btcoex)
+-		return;
+-	btci = cfg->btcoex;
++static void brcmf_btcoex_quiesce_info(struct brcmf_btcoex_info *btci)
++{
++	mutex_lock(&btci->quiesce_lock);
+ 	mutex_lock(&btci->admission_lock);
+ 	WRITE_ONCE(btci->closing, true);
+ 	mutex_unlock(&btci->admission_lock);
+@@ -457,6 +484,17 @@
+ 	btci->timer_on = false;
+ 	btci->bt_state = BRCMF_BT_DHCP_IDLE;
+ 	btci->vif = NULL;
++	mutex_unlock(&btci->quiesce_lock);
++}
++
++void brcmf_btcoex_quiesce(struct brcmf_cfg80211_info *cfg)
++{
++	struct brcmf_btcoex_info *btci = brcmf_btcoex_get(cfg);
++
++	if (!btci)
++		return;
++	brcmf_btcoex_quiesce_info(btci);
++	brcmf_btcoex_put(btci);
+ }
+ 
+ /* Retire the owner without waiting for a worker under caller locks.
+@@ -468,9 +506,11 @@
+ 	struct brcmf_btcoex_info *btci;
+ 	bool restored = false;
+ 
+-	if (!cfg || !vif || !cfg->btcoex)
++	if (!vif)
+ 		return;
+-	btci = cfg->btcoex;
++	btci = brcmf_btcoex_get(cfg);
++	if (!btci)
++		return;
+ 	mutex_lock(&btci->admission_lock);
+ 	vif->btcoex_retired = true;
+ 	if (!btci->closing && btci->vif == vif) {
+@@ -491,17 +531,28 @@
+ 		schedule_work(&btci->retire_work);
+ 	}
+ 	mutex_unlock(&btci->admission_lock);
++	brcmf_btcoex_put(btci);
+ }
+ 
+ /* Called after terminal quiesce and unregister, not on a live interface. */
+ void brcmf_btcoex_detach(struct brcmf_cfg80211_info *cfg)
+ {
+-	if (!cfg->btcoex)
++	struct brcmf_btcoex_info *btci;
++
++	mutex_lock(&cfg->btcoex_owner_lock);
++	btci = cfg->btcoex;
++	cfg->btcoex = NULL;
++	mutex_unlock(&cfg->btcoex_owner_lock);
++	if (!btci)
+ 		return;
+-	brcmf_btcoex_quiesce(cfg);
+-	mutex_destroy(&cfg->btcoex->admission_lock);
+-	kfree(cfg->btcoex);
+-	cfg->btcoex = NULL;
++
++	/* Terminal caller owns cfg; no publication lock held while draining. */
++	brcmf_btcoex_put(btci);
++	wait_for_completion(&btci->refs_done);
++	brcmf_btcoex_quiesce_info(btci);
++	mutex_destroy(&btci->quiesce_lock);
++	mutex_destroy(&btci->admission_lock);
++	kfree(btci);
+ }
+ 
+ static int brcmf_btcoex_dhcp_start(struct brcmf_btcoex_info *btci)
+@@ -553,7 +604,7 @@
+ 			  enum brcmf_btcoex_mode mode, u16 duration)
+ {
+ 	struct brcmf_cfg80211_info *cfg = wiphy_to_cfg(vif->wdev.wiphy);
+-	struct brcmf_btcoex_info *btci = cfg->btcoex;
++	struct brcmf_btcoex_info *btci = brcmf_btcoex_get(cfg);
+ 	struct brcmf_if *ifp;
+ 	int err = 0;
+ 
+@@ -603,5 +654,6 @@
+ 	}
+ out:
+ 	mutex_unlock(&btci->admission_lock);
++	brcmf_btcoex_put(btci);
+ 	return err;
+ }
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -8797,6 +8797,7 @@
+ 		return NULL;
+ 	}
+ 
++	mutex_init(&cfg->btcoex_owner_lock);
+ 	cfg->wiphy = wiphy;
+ 	cfg->pub = drvr;
+ 	init_vif_event(&cfg->vif_event);
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -367,6 +367,7 @@
+ 	struct wiphy *wiphy;
+ 	struct brcmf_cfg80211_conf *conf;
+ 	struct brcmf_p2p_info p2p;
++	struct mutex btcoex_owner_lock;
+ 	struct brcmf_btcoex_info *btcoex;
+ 	struct cfg80211_scan_request *scan_request;
+ 	struct mutex usr_sync;
