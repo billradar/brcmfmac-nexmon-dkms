@@ -1,0 +1,192 @@
+--- a/brcmfmac/bcmsdh.c
++++ b/brcmfmac/bcmsdh.c
+@@ -1179,8 +1179,8 @@
+ 	struct brcmf_bus *bus_if;
+ 	struct brcmf_sdio_dev *sdiodev;
+ 	mmc_pm_flag_t sdio_flags;
+-	bool cap_power_off;
+-	int ret = 0;
++	bool cap_power_off, irq_wake = false;
++	int ret;
+ 
+ 	func = container_of(dev, struct sdio_func, dev);
+ 	brcmf_dbg(SDIO, "Enter: F%d\n", func->num);
+@@ -1190,57 +1190,88 @@
+ 	cap_power_off = !!(func->card->host->caps & MMC_CAP_POWER_OFF_CARD);
+ 
+ 	bus_if = dev_get_drvdata(dev);
++	if (!bus_if)
++		return 0;
++
++	/* Close reset admission before dereferencing reset-owned state.
++	 * Do not synchronously wait for MMC reset from a PM callback.
++	 */
++	ret = brcmf_bus_pause_reset_work(bus_if);
++	if (ret)
++		return ret;
+ 	sdiodev = bus_if->bus_priv.sdio;
+ 
++	if (!sdiodev->bus || !sdiodev->freezer) {
++		ret = -ENODEV;
++		goto reopen;
++	}
++
+ 	if (sdiodev->wowl_enabled || !cap_power_off) {
+-		brcmf_sdiod_freezer_on(sdiodev);
++		ret = brcmf_sdiod_freezer_on(sdiodev);
++		if (ret)
++			goto thaw;
+ 		brcmf_sdio_wd_timer(sdiodev->bus, 0);
+ 
+ 		sdio_flags = MMC_PM_KEEP_POWER;
+ 
+ 		if (sdiodev->wowl_enabled) {
+-			if (sdiodev->settings->bus.sdio.oob_irq_supported)
+-				enable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
+-			else
++			if (sdiodev->settings->bus.sdio.oob_irq_supported) {
++				ret = enable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
++				if (ret)
++					goto thaw;
++				irq_wake = true;
++			} else {
+ 				sdio_flags |= MMC_PM_WAKE_SDIO_IRQ;
++			}
+ 		}
+ 
+-		if (sdio_set_host_pm_flags(sdiodev->func1, sdio_flags))
++		ret = sdio_set_host_pm_flags(sdiodev->func1, sdio_flags);
++		if (ret) {
+ 			brcmf_err("Failed to set pm_flags %x\n", sdio_flags);
++			goto thaw;
++		}
+ 
+ 	} else {
+ 		/* power will be cut so remove device, probe again in resume */
+-		brcmf_bus_cancel_reset_work(bus_if);
+ 		brcmf_sdiod_intr_unregister(sdiodev);
+ 		brcmf_sdiod_change_state(sdiodev, BRCMF_SDIOD_DOWN);
+ 		brcmf_sdio_disable_datawork(sdiodev->bus);
+ 		ret = brcmf_sdiod_remove(sdiodev);
+ 		if (ret)
+ 			brcmf_err("Failed to remove device on suspend\n");
++		/* Keep reset paused even if terminal teardown fails. */
+ 	}
+ 
+ 	return ret;
++
++thaw:
++	if (irq_wake)
++		disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
++	brcmf_sdiod_freezer_off(sdiodev);
++reopen:
++	brcmf_bus_resume_reset_work(bus_if);
++	return ret;
+ }
+ 
+ static int brcmf_ops_sdio_resume(struct device *dev)
+ {
+ 	struct brcmf_bus *bus_if = dev_get_drvdata(dev);
+-	struct brcmf_sdio_dev *sdiodev = bus_if->bus_priv.sdio;
++	struct brcmf_sdio_dev *sdiodev;
+ 	struct sdio_func *func = container_of(dev, struct sdio_func, dev);
+ 	int ret = 0;
+ 	bool cap_power_off = !!(func->card->host->caps & MMC_CAP_POWER_OFF_CARD);
+ 
+ 	brcmf_dbg(SDIO, "Enter: F%d\n", func->num);
+-	if (func->num != 2)
++	if (func->num != 2 || !bus_if ||
++	    !READ_ONCE(bus_if->reset_pm_paused))
+ 		return 0;
+ 
++	sdiodev = bus_if->bus_priv.sdio;
+ 	if (!sdiodev->wowl_enabled && cap_power_off) {
+ 		/* bus was powered off and device removed, probe again */
+ 		ret = brcmf_sdiod_probe(sdiodev);
+ 		if (ret)
+ 			brcmf_err("Failed to probe device on resume\n");
+-		else
+-			brcmf_bus_allow_reset_work(bus_if);
+ 	} else {
+ 		if (sdiodev->wowl_enabled && sdiodev->settings->bus.sdio.oob_irq_supported)
+ 			disable_irq_wake(sdiodev->settings->bus.sdio.oob_irq_nr);
+@@ -1248,6 +1279,8 @@
+ 		brcmf_sdiod_freezer_off(sdiodev);
+ 	}
+ 
++	if (!ret)
++		brcmf_bus_resume_reset_work(bus_if);
+ 	return ret;
+ }
+ 
+--- a/brcmfmac/bus.h
++++ b/brcmfmac/bus.h
+@@ -185,6 +185,7 @@
+ 	struct mutex bus_reset_lock;
+ 	struct work_struct bus_reset;
+ 	bool reset_ready;
++	bool reset_pm_paused; /* protected by bus_reset_lock */
+ 
+ 	const struct brcmf_bus_ops *ops;
+ 	struct brcmf_bus_msgbuf *msgbuf;
+@@ -196,6 +197,8 @@
+ void brcmf_bus_close_reset_admission(struct brcmf_bus *bus_if);
+ void brcmf_bus_cancel_reset_work(struct brcmf_bus *bus_if);
+ void brcmf_bus_allow_reset_work(struct brcmf_bus *bus_if);
++int brcmf_bus_pause_reset_work(struct brcmf_bus *bus_if);
++void brcmf_bus_resume_reset_work(struct brcmf_bus *bus_if);
+ 
+ /*
+  * callback wrappers
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -1237,7 +1237,7 @@
+ static void brcmf_bus_schedule_reset(struct brcmf_bus *bus_if)
+ {
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (!bus_if->removing && bus_if->reset_ready)
++	if (!bus_if->removing && !bus_if->reset_pm_paused && bus_if->reset_ready)
+ 		schedule_work(&bus_if->bus_reset);
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+@@ -1263,13 +1263,39 @@
+ 	mutex_unlock(&bus_if->bus_reset_lock);
+ }
+ 
++/*
++ * PM callbacks must not wait for reset work that can enter MMC/device-core
++ * callbacks. Reject suspend while reset is queued, running or the bus has
++ * not finished starting. The same lock gates all reset admission.
++ */
++int brcmf_bus_pause_reset_work(struct brcmf_bus *bus_if)
++{
++	int ret = -EBUSY;
++
++	mutex_lock(&bus_if->bus_reset_lock);
++	if (!bus_if->removing && !bus_if->reset_pm_paused &&
++	    bus_if->reset_ready && !work_busy(&bus_if->bus_reset)) {
++		WRITE_ONCE(bus_if->reset_pm_paused, true);
++		ret = 0;
++	}
++	mutex_unlock(&bus_if->bus_reset_lock);
++	return ret;
++}
++
++void brcmf_bus_resume_reset_work(struct brcmf_bus *bus_if)
++{
++	mutex_lock(&bus_if->bus_reset_lock);
++	WRITE_ONCE(bus_if->reset_pm_paused, false);
++	mutex_unlock(&bus_if->bus_reset_lock);
++}
++
+ static void brcmf_core_bus_reset(struct work_struct *work)
+ {
+ 	struct brcmf_bus *bus_if = container_of(work, struct brcmf_bus,
+                                                bus_reset);
+ 
+ 	mutex_lock(&bus_if->bus_reset_lock);
+-	if (bus_if->removing || !bus_if->reset_ready) {
++	if (bus_if->removing || bus_if->reset_pm_paused || !bus_if->reset_ready) {
+ 		mutex_unlock(&bus_if->bus_reset_lock);
+ 		return;
+ 	}
