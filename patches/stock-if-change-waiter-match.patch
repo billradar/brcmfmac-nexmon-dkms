@@ -1,0 +1,17 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -7219,6 +7219,14 @@
+ 		return 0;
+ 
+ 	case BRCMF_E_IF_CHANGE:
++		/* Only the armed interface may signal a change. Preserve an
++		 * already accepted add/delete result until its waiter disarms.
++		 */
++		if (!vif || vif != ifp->vif ||
++		    (event->action && event->action != BRCMF_E_IF_CHANGE)) {
++			spin_unlock(&event->vif_event_lock);
++			return 0;
++		}
+ 		event->action = ifevent->action;
+ 		spin_unlock(&event->vif_event_lock);
+ 		wake_up(&event->vif_wq);
