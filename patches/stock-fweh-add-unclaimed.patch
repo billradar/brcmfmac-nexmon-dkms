@@ -1,0 +1,144 @@
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -951,7 +951,8 @@
+ }
+ 
+ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
+-			      bool is_p2pdev, const char *name, u8 *mac_addr)
++			      bool is_p2pdev, bool replace, const char *name,
++			      u8 *mac_addr)
+ {
+ 	struct brcmf_if *ifp;
+ 	struct net_device *ndev;
+@@ -963,12 +964,17 @@
+ 	    ifidx < 0 || ifidx >= BRCMF_MAX_IFS)
+ 		return ERR_PTR(-EINVAL);
+ 
+-	ifp = drvr->iflist[bsscfgidx];
++	ifp = READ_ONCE(drvr->iflist[bsscfgidx]);
+ 	/*
+ 	 * Delete the existing interface before overwriting it
+ 	 * in case we missed the BRCMF_E_IF_DEL event.
+ 	 */
+ 	if (ifp) {
++		/* A waiter-owned ADD must not destroy an occupied slot before
++		 * cfg80211 has accepted the new interface.
++		 */
++		if (!replace)
++			return ERR_PTR(-EBUSY);
+ 		if (!ifidx || !bsscfgidx || !ifp->ndev) {
+ 			bphy_err(drvr, "duplicate primary/non-netdev interface ignored\n");
+ 			return ERR_PTR(-EINVAL);
+@@ -1009,6 +1015,20 @@
+ 
+ 	/* Publish only after all lookup-visible fields are initialized. */
+ 	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	/* Refuse a concurrent publication. Ordinary waiter-owned netdevs
++	 * must not share a protocol interface index with another BSS.
++	 * P2P_DEVICE firmware aliases remain permitted.
++	 */
++	if (READ_ONCE(drvr->iflist[bsscfgidx]) ||
++	    (!replace && !is_p2pdev &&
++	     READ_ONCE(drvr->if2bss[ifidx]) != BRCMF_BSSIDX_INVALID)) {
++		spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++		if (ifp->ndev)
++			free_netdev(ifp->ndev);
++		else
++			kfree(ifp);
++		return ERR_PTR(-EBUSY);
++	}
+ 	atomic_inc(&drvr->if_event_epoch[bsscfgidx]);
+ 	smp_store_release(&drvr->iflist[bsscfgidx], ifp);
+ 	if (ifp->ndev &&
+@@ -1437,7 +1457,7 @@
+ 	brcmf_dbg(TRACE, "\n");
+ 
+ 	/* add primary networking interface */
+-	ifp = brcmf_add_if(drvr, 0, 0, false, "wlan%d",
++	ifp = brcmf_add_if(drvr, 0, 0, false, false, "wlan%d",
+ 			   is_valid_ether_addr(drvr->settings->mac) ? drvr->settings->mac : NULL);
+ 	if (IS_ERR(ifp))
+ 		return PTR_ERR(ifp);
+--- a/brcmfmac/core.h
++++ b/brcmfmac/core.h
+@@ -219,7 +219,8 @@
+ void brcmf_configure_arp_nd_offload(struct brcmf_if *ifp, bool enable);
+ int brcmf_net_attach(struct brcmf_if *ifp, bool locked);
+ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
+-			      bool is_p2pdev, const char *name, u8 *mac_addr);
++			      bool is_p2pdev, bool replace, const char *name,
++			      u8 *mac_addr);
+ void brcmf_remove_interface(struct brcmf_if *ifp, bool locked);
+ void brcmf_txflowblock_if(struct brcmf_if *ifp,
+ 			  enum brcmf_netif_stop_reason reason, bool state);
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -7190,11 +7190,15 @@
+ 		/* A waiter may have timed out, already accepted ADD, or be
+ 		 * deleting/changing an existing interface. Never rebind it.
+ 		 */
+-		if (!vif || event->expected_action != BRCMF_E_IF_ADD ||
+-		    event->action || vif->ifp || ifp->vif) {
++		if (ifp->vif) {
+ 			spin_unlock(&event->vif_event_lock);
+ 			return -EBADF;
+ 		}
++		if (!vif || event->expected_action != BRCMF_E_IF_ADD ||
++		    event->action || vif->ifp) {
++			spin_unlock(&event->vif_event_lock);
++			return BRCMF_FWEH_IF_ADD_UNCLAIMED;
++		}
+ 
+ 		event->action = ifevent->action;
+ 		ifp->vif = vif;
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -210,20 +210,32 @@
+ 	}
+ 
+ 	if (ifevent->action == BRCMF_E_IF_ADD) {
++		brcmf_fweh_handler_t handler;
++
++		/* Snapshot ownership once. Do not replace an occupied BSS in
++		 * the cfg80211 waiter path, even if the waiter later rejects ADD.
++		 */
++		handler = READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF]);
+ 		brcmf_dbg(EVENT, "adding %s (%pM)\n", emsg->ifname,
+ 			  emsg->addr);
+ 		ifp = brcmf_add_if(drvr, ifevent->bsscfgidx, ifevent->ifidx,
+-				   is_p2pdev, emsg->ifname, emsg->addr);
++				   is_p2pdev, !handler, emsg->ifname,
++				   emsg->addr);
+ 		if (IS_ERR(ifp))
+ 			return;
+ 		if (!is_p2pdev)
+ 			brcmf_proto_add_if(drvr, ifp);
+-		if (!READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF])) {
+-			if (brcmf_net_attach(ifp, false) < 0) {
++		if (handler) {
++			result = handler(ifp, emsg, data);
++			/* The callback explicitly declined ownership. A successful
++			 * callback may have woken a waiter that already freed ifp.
++			 */
++			if (result == BRCMF_FWEH_IF_ADD_UNCLAIMED)
+ 				brcmf_remove_interface(ifp, false);
+-				return;
+-			}
++		} else if (brcmf_net_attach(ifp, false) < 0) {
++			brcmf_remove_interface(ifp, false);
+ 		}
++		return;
+ 	}
+ 
+ 	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
+--- a/brcmfmac/fweh.h
++++ b/brcmfmac/fweh.h
+@@ -379,6 +379,8 @@
+ 
+ /* Positive callback result: IF_DEL belongs to the matching waiter. */
+ #define BRCMF_FWEH_IF_DEL_HANDOFF 1
++/* Explicit rejection of a newly allocated, still unbound ADD. */
++#define BRCMF_FWEH_IF_ADD_UNCLAIMED 2
+ 
+ const char *brcmf_fweh_event_name(enum brcmf_fweh_event_code code);
+ 
