@@ -1,0 +1,111 @@
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2012 Broadcom Corporation
+  */
+ #include <linux/netdevice.h>
++#include <linux/rtnetlink.h>
+ 
+ #include "brcmu_wifi.h"
+ #include "brcmu_utils.h"
+@@ -129,28 +130,58 @@
+ 	return err;
+ }
+ 
+-/* Pair the special DEL/CHANGE slot with its queued epoch. This is a
+- * stale-queue filter, not a lease across the sleeping handler.
++/* Pair the special DEL/CHANGE slot with its queued epoch. Non-netdev
++ * storage is pinned through callback and handoff (even before create
++ * commit). Netdev special events and protocol resources remain unpinned.
+  */
+ static struct brcmf_if *
+ brcmf_fweh_lookup_if_event(struct brcmf_pub *drvr,
+ 			 const struct brcmf_fweh_queue_item *event,
+-			 const struct brcmf_if_event *ifevent)
++			 const struct brcmf_if_event *ifevent,
++			 bool *p2pdev_lease)
+ {
+ 	struct brcmf_if *ifp = NULL;
+ 	unsigned long flags;
+ 	u8 bss = ifevent->bsscfgidx;
+ 
++	*p2pdev_lease = false;
+ 	if (bss >= BRCMF_MAX_IFS)
+ 		return NULL;
+ 	spin_lock_irqsave(&drvr->if_event_lock, flags);
+ 	if (event->if_epoch + !event->if_epoch_bound ==
+ 	    (u32)atomic_read(&drvr->if_event_epoch[bss]))
+ 		ifp = smp_load_acquire(&drvr->iflist[bss]);
+-	if (ifp && ifp->ifidx != ifevent->ifidx)
++	if (ifp && (ifp->ifidx != ifevent->ifidx || ifp->fweh_retiring))
+ 		ifp = NULL;
++	if (ifp && !ifp->ndev) {
++		refcount_inc(&ifp->fweh_p2pdev_refs);
++		*p2pdev_lease = true;
++	}
+ 	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
+ 	return ifp;
++}
++
++/* Unclaimed non-netdev DEL is not a waiter handoff. Serialize removal
++ * with nl80211 delete and terminal non-netdev removal before touching
++ * protocol or cfg80211 state. Recheck the pinned slot after lock wait.
++ * The caller holds storage, not either of these sleeping locks.
++ */
++static void brcmf_fweh_remove_p2pdev(struct brcmf_pub *drvr,
++				    struct brcmf_if *ifp)
++{
++	unsigned long flags;
++	bool still_current;
++
++	rtnl_lock();
++	wiphy_lock(drvr->wiphy);
++	spin_lock_irqsave(&drvr->if_event_lock, flags);
++	still_current = drvr->iflist[ifp->bsscfgidx] == ifp &&
++		  !ifp->fweh_retiring;
++	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++	if (still_current)
++		brcmf_remove_interface(ifp, true);
++	wiphy_unlock(drvr->wiphy);
++	rtnl_unlock();
+ }
+ 
+ /**
+@@ -168,6 +199,7 @@
+ 	struct brcmf_if_event *ifevent = data;
+ 	struct brcmf_if *ifp;
+ 	bool is_p2pdev;
++	bool p2pdev_lease = false;
+ 	int result;
+ 
+ 	if (emsg->datalen < sizeof(*ifevent))
+@@ -202,7 +234,8 @@
+ 
+ 	if (ifevent->action == BRCMF_E_IF_DEL ||
+ 	    ifevent->action == BRCMF_E_IF_CHANGE) {
+-		ifp = brcmf_fweh_lookup_if_event(drvr, event, ifevent);
++		ifp = brcmf_fweh_lookup_if_event(drvr, event, ifevent,
++						   &p2pdev_lease);
+ 		if (!ifp)
+ 			return;
+ 	} else {
+@@ -248,8 +281,17 @@
+ 	 * re-read the armed state or dereference ifp after handoff.
+ 	 */
+ 	if (ifevent->action == BRCMF_E_IF_DEL &&
+-	    result != BRCMF_FWEH_IF_DEL_HANDOFF && ifp)
+-		brcmf_remove_interface(ifp, false);
++	    result != BRCMF_FWEH_IF_DEL_HANDOFF && ifp) {
++		if (p2pdev_lease)
++			brcmf_fweh_remove_p2pdev(drvr, ifp);
++		else
++			brcmf_remove_interface(ifp, false);
++	}
++	/* A matching DEL can wake the owner before we return. The type
++	 * was captured while published; only release storage after handoff.
++	 */
++	if (p2pdev_lease)
++		brcmf_fweh_p2pdev_put(ifp);
+ }
+ 
+ static void brcmf_fweh_map_event_code(struct brcmf_fweh_info *fweh,
