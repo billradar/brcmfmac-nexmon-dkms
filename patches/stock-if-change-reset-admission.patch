@@ -1,0 +1,52 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -7238,11 +7238,15 @@
+ 		 * already accepted add/delete result until its waiter disarms.
+ 		 */
+ 		if (!vif || event->expected_action != BRCMF_E_IF_CHANGE ||
+-		    vif != ifp->vif ||
+-		    (event->action && event->action != BRCMF_E_IF_CHANGE)) {
++		    vif != ifp->vif || event->action) {
+ 			spin_unlock(&event->vif_event_lock);
+ 			return 0;
+ 		}
++		/* The current protocol reset hook is non-sleeping. Complete
++		 * it before publishing the result to the waiter, once per
++		 * admitted change. Protocol resource lifetime is separate.
++		 */
++		brcmf_proto_reset_if(ifp->drvr, ifp);
+ 		event->action = ifevent->action;
+ 		spin_unlock(&event->vif_event_lock);
+ 		wake_up(&event->vif_wq);
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -271,8 +271,19 @@
+ 		return;
+ 	}
+ 
+-	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE)
+-		brcmf_proto_reset_if(drvr, ifp);
++	if (ifp && ifevent->action == BRCMF_E_IF_CHANGE) {
++		brcmf_fweh_handler_t handler;
++
++		/* A managed CHANGE resets protocol only upon waiter admission.
++		 * Preserve the legacy reset when no IF handler is registered.
++		 */
++		handler = READ_ONCE(drvr->fweh->evt_handler[BRCMF_E_IF]);
++		if (handler)
++			handler(ifp, emsg, data);
++		else
++			brcmf_proto_reset_if(drvr, ifp);
++		goto put_lease;
++	}
+ 
+ 	result = brcmf_fweh_call_event_handler(drvr, ifp, emsg->event_code,
+ 					      emsg, data);
+@@ -290,6 +301,7 @@
+ 	/* A matching DEL can wake the owner before we return. The type
+ 	 * was captured while published; only release storage after handoff.
+ 	 */
++put_lease:
+ 	if (p2pdev_lease)
+ 		brcmf_fweh_p2pdev_put(ifp);
+ }
