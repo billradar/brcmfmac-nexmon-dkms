@@ -1,0 +1,81 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -8505,7 +8505,7 @@
+ 	    event->action == BRCMF_E_IF_ADD && vif->ifp &&
+ 	    (!slot || !*slot)) {
+ 		if (slot)
+-			*slot = vif;
++			WRITE_ONCE(*slot, vif);
+ 		event->vif = NULL;
+ 		event->action = 0;
+ 		event->expected_action = 0;
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -782,6 +782,8 @@
+ 	brcmf_btcoex_retire_vif(ifp->drvr->config, ifp->vif);
+ 	brcmf_rx_unpublish_if(ifp);
+ 	brcmf_proto_bcdc_reorder_if(ifp, false);
++	/* Drop published connection aliases before netdev/vif destruction. */
++	brcmf_p2p_forget_conn_vif(ifp->drvr->config, ifp->vif);
+ 
+ 	if (ndev->reg_state == NETREG_REGISTERED) {
+ 		if (locked)
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2276,7 +2276,7 @@
+ 		return -ENODEV;
+ 
+ 	for (i = P2PAPI_BSSCFG_CONNECTION; i < P2PAPI_BSSCFG_MAX; i++) {
+-		if (!cfg->p2p.bss_idx[i].vif) {
++		if (!READ_ONCE(cfg->p2p.bss_idx[i].vif)) {
+ 			if (i == P2PAPI_BSSCFG_CONNECTION2 &&
+ 			    !(brcmf_feat_is_enabled(ifp, BRCMF_FEAT_RSDB))) {
+ 				brcmf_err("Multi p2p not supported");
+@@ -2470,14 +2470,30 @@
+ 	brcmf_remove_interface(vif->ifp, true);
+ 
+ 	brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
+-	if (iftype != NL80211_IFTYPE_P2P_DEVICE) {
+-		if (vif == p2p->bss_idx[P2PAPI_BSSCFG_CONNECTION].vif)
+-			p2p->bss_idx[P2PAPI_BSSCFG_CONNECTION].vif = NULL;
+-		if (vif == p2p->bss_idx[P2PAPI_BSSCFG_CONNECTION2].vif)
+-			p2p->bss_idx[P2PAPI_BSSCFG_CONNECTION2].vif = NULL;
+-	}
+ 
+ 	return err;
++}
++
++/* Retire only connection slots owned by this vif. Use the same lock
++ * as create commit, including when removal was initiated by firmware.
++ * This does not pin other readers or serialize firmware replacement.
++ */
++void brcmf_p2p_forget_conn_vif(struct brcmf_cfg80211_info *cfg,
++			      struct brcmf_cfg80211_vif *vif)
++{
++	struct brcmf_cfg80211_vif_event *event;
++	int i;
++
++	if (!cfg || !vif)
++		return;
++
++	event = &cfg->vif_event;
++	spin_lock(&event->vif_event_lock);
++	for (i = P2PAPI_BSSCFG_CONNECTION; i < P2PAPI_BSSCFG_MAX; i++) {
++		if (cfg->p2p.bss_idx[i].vif == vif)
++			WRITE_ONCE(cfg->p2p.bss_idx[i].vif, NULL);
++	}
++	spin_unlock(&event->vif_event_lock);
+ }
+ 
+ void brcmf_p2p_ifp_removed(struct brcmf_if *ifp, bool locked)
+--- a/brcmfmac/p2p.h
++++ b/brcmfmac/p2p.h
+@@ -149,6 +149,8 @@
+ int brcmf_p2p_del_vif(struct wiphy *wiphy, struct wireless_dev *wdev);
+ int brcmf_p2p_ifchange(struct brcmf_cfg80211_info *cfg,
+ 		       enum brcmf_fil_p2p_if_types if_type);
++void brcmf_p2p_forget_conn_vif(struct brcmf_cfg80211_info *cfg,
++			      struct brcmf_cfg80211_vif *vif);
+ void brcmf_p2p_ifp_removed(struct brcmf_if *ifp, bool rtnl_locked);
+ int brcmf_p2p_start_device(struct wiphy *wiphy, struct wireless_dev *wdev);
+ void brcmf_p2p_stop_device(struct wiphy *wiphy, struct wireless_dev *wdev);
