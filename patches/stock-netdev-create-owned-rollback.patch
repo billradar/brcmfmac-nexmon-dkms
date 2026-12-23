@@ -1,0 +1,300 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -827,6 +827,7 @@
+ 	struct brcmf_pub *drvr = cfg->pub;
+ 	struct brcmf_cfg80211_vif *vif;
+ 	int err;
++	bool added;
+ 
+ 	if (type != NL80211_IFTYPE_STATION && type != NL80211_IFTYPE_AP)
+ 		return ERR_PTR(-EINVAL);
+@@ -846,40 +847,41 @@
+ 		err = brcmf_cfg80211_request_sta_if(ifp, params->macaddr);
+ 	else
+ 		err = brcmf_cfg80211_request_ap_if(ifp);
+-	if (err) {
+-		brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
+-		goto fail;
+-	}
+-
+-	/* wait for firmware event */
+-	err = brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_ADD,
+-					    BRCMF_VIF_EVENT_TIMEOUT);
+-	brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
+-	if (!err) {
++	if (!err &&
++	    !brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_ADD,
++					 BRCMF_VIF_EVENT_TIMEOUT)) {
+ 		bphy_err(drvr, "timeout occurred\n");
+ 		err = -EIO;
++	}
++	ifp = brcmf_cfg80211_finish_create(cfg, vif, &added);
++	if (!ifp) {
++		if (!err)
++			err = -ENOENT;
+ 		goto fail;
+ 	}
+-
+-	/* interface created in firmware */
+-	ifp = vif->ifp;
+-	if (!ifp) {
+-		bphy_err(drvr, "no if pointer provided\n");
+-		err = -ENOENT;
+-		goto fail;
++	if (err || !added || !ifp->ndev) {
++		if (!err)
++			err = -EIO;
++		goto rollback;
+ 	}
+ 
+ 	strscpy(ifp->ndev->name, name, sizeof(ifp->ndev->name));
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		/* The published interface owns vif; remove it exactly once. */
+-		brcmf_remove_interface(ifp, true);
+-		return ERR_PTR(err);
+-	}
+-
+-	return &ifp->vif->wdev;
+-
++		goto rollback;
++	}
++
++	if (!brcmf_cfg80211_commit_create(cfg, vif, NULL)) {
++		err = -EIO;
++		goto rollback;
++	}
++	return &vif->wdev;
++
++rollback:
++	brcmf_remove_interface(ifp, true);
++	brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
++	return ERR_PTR(err);
+ fail:
+ 	brcmf_free_vif(vif);
+ 	return ERR_PTR(err);
+@@ -7200,7 +7202,8 @@
+ 			return -EBADF;
+ 		}
+ 		if (!vif || event->expected_action != BRCMF_E_IF_ADD ||
+-		    event->action || vif->ifp) {
++		    event->action || vif->ifp ||
++		    (!ifp->ndev && vif->wdev.iftype != NL80211_IFTYPE_P2P_DEVICE)) {
+ 			spin_unlock(&event->vif_event_lock);
+ 			return BRCMF_FWEH_IF_ADD_UNCLAIMED;
+ 		}
+@@ -8464,6 +8467,54 @@
+ 	spin_unlock(&event->vif_event_lock);
+ }
+ 
++/* If ADD bound a vif, keep its waiter armed for matching DEL handoff
++ * until the creator has either published success or removed the interface.
++ * Otherwise close the ADD admission before freeing the unbound vif.
++ */
++struct brcmf_if *
++brcmf_cfg80211_finish_create(struct brcmf_cfg80211_info *cfg,
++			struct brcmf_cfg80211_vif *vif, bool *added)
++{
++	struct brcmf_cfg80211_vif_event *event = &cfg->vif_event;
++	struct brcmf_if *ifp;
++
++	spin_lock(&event->vif_event_lock);
++	ifp = vif->ifp;
++	*added = event->action == BRCMF_E_IF_ADD;
++	if (!ifp) {
++		event->vif = NULL;
++		event->action = 0;
++		event->expected_action = 0;
++	}
++	spin_unlock(&event->vif_event_lock);
++	return ifp;
++}
++
++/* Publish optional P2P connection slot and disarm in one transaction.
++ * A matching DEL received after ADD but before commit requires rollback.
++ */
++bool brcmf_cfg80211_commit_create(struct brcmf_cfg80211_info *cfg,
++				 struct brcmf_cfg80211_vif *vif,
++				 struct brcmf_cfg80211_vif **slot)
++{
++	struct brcmf_cfg80211_vif_event *event = &cfg->vif_event;
++	bool committed = false;
++
++	spin_lock(&event->vif_event_lock);
++	if (event->vif == vif && event->expected_action == BRCMF_E_IF_ADD &&
++	    event->action == BRCMF_E_IF_ADD && vif->ifp &&
++	    (!slot || !*slot)) {
++		if (slot)
++			*slot = vif;
++		event->vif = NULL;
++		event->action = 0;
++		event->expected_action = 0;
++		committed = true;
++	}
++	spin_unlock(&event->vif_event_lock);
++	return committed;
++}
++
+ bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg)
+ {
+ 	struct brcmf_cfg80211_vif_event *event = &cfg->vif_event;
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -490,6 +490,12 @@
+ 			     unsigned long state);
+ void brcmf_cfg80211_arm_vif_event(struct brcmf_cfg80211_info *cfg,
+ 				  struct brcmf_cfg80211_vif *vif, u8 action);
++struct brcmf_if *
++brcmf_cfg80211_finish_create(struct brcmf_cfg80211_info *cfg,
++			    struct brcmf_cfg80211_vif *vif, bool *added);
++bool brcmf_cfg80211_commit_create(struct brcmf_cfg80211_info *cfg,
++				 struct brcmf_cfg80211_vif *vif,
++				 struct brcmf_cfg80211_vif **slot);
+ bool brcmf_cfg80211_vif_event_armed(struct brcmf_cfg80211_info *cfg);
+ int brcmf_cfg80211_wait_vif_event(struct brcmf_cfg80211_info *cfg,
+ 				  u8 action, ulong timeout);
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2138,29 +2138,6 @@
+ 	return brcmf_fil_iovar_data_set(ifp, "p2p_ifdel", addr, ETH_ALEN);
+ }
+ 
+-/* If ADD bound a vif, keep its waiter armed for matching DEL handoff
+- * until the creator has either published success or removed the interface.
+- * Otherwise close the ADD admission before freeing the unbound vif.
+- */
+-static struct brcmf_if *
+-brcmf_p2p_finish_create(struct brcmf_cfg80211_info *cfg,
+-			struct brcmf_cfg80211_vif *vif, bool *added)
+-{
+-	struct brcmf_cfg80211_vif_event *event = &cfg->vif_event;
+-	struct brcmf_if *ifp;
+-
+-	spin_lock(&event->vif_event_lock);
+-	ifp = vif->ifp;
+-	*added = event->action == BRCMF_E_IF_ADD;
+-	if (!ifp) {
+-		event->vif = NULL;
+-		event->action = 0;
+-		event->expected_action = 0;
+-	}
+-	spin_unlock(&event->vif_event_lock);
+-	return ifp;
+-}
+-
+ /**
+  * brcmf_p2p_create_p2pdev() - create a P2P_DEVICE virtual interface.
+  *
+@@ -2218,7 +2195,7 @@
+ 			err = -EIO;
+ 		}
+ 	}
+-	p2p_ifp = brcmf_p2p_finish_create(p2p->cfg, p2p_vif, &added);
++	p2p_ifp = brcmf_cfg80211_finish_create(p2p->cfg, p2p_vif, &added);
+ 	brcmf_fweh_p2pdev_setup(pri_ifp, false);
+ 	if (!p2p_ifp) {
+ 		if (!err)
+@@ -2332,6 +2309,7 @@
+ 	enum brcmf_fil_p2p_if_types iftype;
+ 	int err = 0;
+ 	int connidx;
++	bool added;
+ 	u8 *p2p_intf_addr;
+ 
+ 	if (brcmf_cfg80211_vif_event_armed(cfg))
+@@ -2356,7 +2334,6 @@
+ 	vif = brcmf_alloc_vif(cfg, type);
+ 	if (IS_ERR(vif))
+ 		return (struct wireless_dev *)vif;
+-	brcmf_cfg80211_arm_vif_event(cfg, vif, BRCMF_E_IF_ADD);
+ 
+ 	connidx = brcmf_p2p_get_conn_idx(cfg);
+ 
+@@ -2367,32 +2344,29 @@
+ 	else
+ 		err = -EINVAL;
+ 
+-	if (!err)
+-		err =  brcmf_p2p_request_p2p_if(&cfg->p2p, ifp,
+-						p2p_intf_addr, iftype);
+-
++	if (err)
++		goto fail;
++
++	brcmf_cfg80211_arm_vif_event(cfg, vif, BRCMF_E_IF_ADD);
++	err = brcmf_p2p_request_p2p_if(&cfg->p2p, ifp,
++				      p2p_intf_addr, iftype);
+ 	if (err) {
+ 		brcmf_err("request p2p interface failed\n");
+-		brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
+-		goto fail;
+-	}
+-
+-	/* wait for firmware event */
+-	err = brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_ADD,
+-					    BRCMF_VIF_EVENT_TIMEOUT);
+-	brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
+-	if (!err) {
++	} else if (!brcmf_cfg80211_wait_vif_event(cfg, BRCMF_E_IF_ADD,
++						  BRCMF_VIF_EVENT_TIMEOUT)) {
+ 		bphy_err(drvr, "timeout occurred\n");
+ 		err = -EIO;
++	}
++	ifp = brcmf_cfg80211_finish_create(cfg, vif, &added);
++	if (!ifp) {
++		if (!err)
++			err = -ENOENT;
+ 		goto fail;
+ 	}
+-
+-	/* interface created in firmware */
+-	ifp = vif->ifp;
+-	if (!ifp) {
+-		bphy_err(drvr, "no if pointer provided\n");
+-		err = -ENOENT;
+-		goto fail;
++	if (err || !added || !ifp->ndev) {
++		if (!err)
++			err = -EIO;
++		goto rollback;
+ 	}
+ 
+ 	strscpy(ifp->ndev->name, name, sizeof(ifp->ndev->name));
+@@ -2400,12 +2374,9 @@
+ 	err = brcmf_net_attach(ifp, true);
+ 	if (err) {
+ 		bphy_err(drvr, "Registering netdevice failed\n");
+-		/* The published interface owns vif; remove it exactly once. */
+-		brcmf_remove_interface(ifp, true);
+-		return ERR_PTR(err);
+-	}
+-
+-	cfg->p2p.bss_idx[connidx].vif = vif;
++		goto rollback;
++	}
++
+ 	/* Disable firmware roaming for P2P interface  */
+ 	brcmf_fil_iovar_int_set(ifp, "roam_off", 1);
+ 	if (iftype == BRCMF_FIL_P2P_IF_GO) {
+@@ -2413,8 +2384,18 @@
+ 		brcmf_fil_cmd_int_set(ifp, BRCMF_C_SET_SCB_TIMEOUT,
+ 				      BRCMF_SCB_TIMEOUT_VALUE);
+ 	}
+-	return &ifp->vif->wdev;
+-
++	if (!brcmf_cfg80211_commit_create(cfg, vif,
++					&cfg->p2p.bss_idx[connidx].vif)) {
++		err = -EIO;
++		goto rollback;
++	}
++	return &vif->wdev;
++
++rollback:
++	/* Keep DEL handoff armed through local interface removal. */
++	brcmf_remove_interface(ifp, true);
++	brcmf_cfg80211_arm_vif_event(cfg, NULL, 0);
++	return ERR_PTR(err);
+ fail:
+ 	brcmf_free_vif(vif);
+ 	return ERR_PTR(err);
