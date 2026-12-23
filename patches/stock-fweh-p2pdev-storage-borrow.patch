@@ -1,0 +1,169 @@
+--- a/brcmfmac/cfg80211.c
++++ b/brcmfmac/cfg80211.c
+@@ -6397,10 +6397,15 @@
+ 	return vif;
+ }
+ 
+-void brcmf_free_vif(struct brcmf_cfg80211_vif *vif)
++void brcmf_retire_vif(struct brcmf_cfg80211_vif *vif)
+ {
+ 	brcmf_btcoex_retire_vif(wdev_to_cfg(&vif->wdev), vif);
+ 	list_del(&vif->list);
++}
++
++void brcmf_free_vif(struct brcmf_cfg80211_vif *vif)
++{
++	brcmf_retire_vif(vif);
+ 	kfree(vif);
+ }
+ 
+--- a/brcmfmac/cfg80211.h
++++ b/brcmfmac/cfg80211.h
+@@ -478,6 +478,7 @@
+ 
+ struct brcmf_cfg80211_vif *brcmf_alloc_vif(struct brcmf_cfg80211_info *cfg,
+ 					   enum nl80211_iftype type);
++void brcmf_retire_vif(struct brcmf_cfg80211_vif *vif);
+ void brcmf_free_vif(struct brcmf_cfg80211_vif *vif);
+ 
+ s32 brcmf_vif_set_mgmt_ie(struct brcmf_cfg80211_vif *vif, s32 pktflag,
+--- a/brcmfmac/core.c
++++ b/brcmfmac/core.c
+@@ -990,6 +990,7 @@
+ 		ifp = kzalloc(sizeof(*ifp), GFP_KERNEL);
+ 		if (!ifp)
+ 			return ERR_PTR(-ENOMEM);
++		refcount_set(&ifp->fweh_p2pdev_refs, 1);
+ 	} else {
+ 		brcmf_dbg(INFO, "allocate netdev interface\n");
+ 		/* Allocate netdev, including space for private structure */
+@@ -1042,6 +1043,18 @@
+ 	return ifp;
+ }
+ 
++/* Non-netdev ordinary FWEH borrows pin both allocations. The owner
++ * drops its reference only after unregister/list retirement. The final
++ * put cannot depend on RTNL, the wiphy, or firmware I/O.
++ */
++void brcmf_fweh_p2pdev_put(struct brcmf_if *ifp)
++{
++	if (refcount_dec_and_test(&ifp->fweh_p2pdev_refs)) {
++		kfree(ifp->vif);
++		kfree(ifp);
++	}
++}
++
+ static void brcmf_del_if(struct brcmf_if *ifp, bool locked)
+ {
+ 	int bsscfgidx = ifp->bsscfgidx;
+@@ -1074,7 +1087,7 @@
+ 		 */
+ 		brcmf_rx_unpublish_if(ifp);
+ 		brcmf_p2p_ifp_removed(ifp, locked);
+-		kfree(ifp);
++		brcmf_fweh_p2pdev_put(ifp);
+ 	}
+ }
+ 
+--- a/brcmfmac/core.h
++++ b/brcmfmac/core.h
+@@ -10,6 +10,7 @@
+ #ifndef BRCMFMAC_CORE_H
+ #define BRCMFMAC_CORE_H
+ 
++#include <linux/refcount.h>
+ #include <net/cfg80211.h>
+ #include "fweh.h"
+ 
+@@ -193,6 +194,8 @@
+ 	/* Protected by drvr->if_event_lock. Ready is never cleared. */
+ 	bool fweh_netdev_ready;
+ 	bool fweh_retiring;
++	bool fweh_p2pdev_ready;
++	refcount_t fweh_p2pdev_refs;
+ 	struct brcmf_pub *drvr;
+ 	struct brcmf_cfg80211_vif *vif;
+ 	struct net_device *ndev;
+@@ -221,6 +224,7 @@
+ struct brcmf_if *brcmf_add_if(struct brcmf_pub *drvr, s32 bsscfgidx, s32 ifidx,
+ 			      bool is_p2pdev, bool replace, const char *name,
+ 			      u8 *mac_addr);
++void brcmf_fweh_p2pdev_put(struct brcmf_if *ifp);
+ void brcmf_remove_interface(struct brcmf_if *ifp, bool locked);
+ void brcmf_txflowblock_if(struct brcmf_if *ifp,
+ 			  enum brcmf_netif_stop_reason reason, bool state);
+--- a/brcmfmac/fweh.c
++++ b/brcmfmac/fweh.c
+@@ -313,9 +313,9 @@
+ 	return event;
+ }
+ 
+-/* Acquire a netdev storage reference while the slot is still published.
+- * Registered netdevs are released by netdev teardown, not the event worker.
+- * Non-netdev P2P interfaces still need an independent lifetime mechanism.
++/* Acquire storage references while the slot is still published.
++ * Non-netdev P2P borrows pin the ifp/vif pair after create commit and
++ * registration. Neither storage reference pins protocol resources.
+  */
+ static struct brcmf_if *
+ brcmf_fweh_borrow_if(struct brcmf_pub *drvr,
+@@ -342,6 +342,13 @@
+ 	if (ifp->ndev) {
+ 		*ndev = ifp->ndev;
+ 		dev_hold(*ndev);
++	} else {
++		if (!ifp->fweh_p2pdev_ready || !ifp->vif ||
++		    !READ_ONCE(ifp->vif->wdev.registered)) {
++			ifp = NULL;
++			goto out;
++		}
++		refcount_inc(&ifp->fweh_p2pdev_refs);
+ 	}
+ out:
+ 	spin_unlock_irqrestore(&drvr->if_event_lock, flags);
+@@ -417,6 +424,8 @@
+ 						    &emsg, event->data);
+ 		if (ndev)
+ 			dev_put(ndev);
++		else
++			brcmf_fweh_p2pdev_put(ifp);
+ 		if (err) {
+ 			bphy_err(drvr, "event handler failed (%d)\n",
+ 				 event->code);
+--- a/brcmfmac/p2p.c
++++ b/brcmfmac/p2p.c
+@@ -2179,6 +2179,7 @@
+ 	struct brcmf_cfg80211_vif_event *event = &p2p->cfg->vif_event;
+ 	int err;
+ 	bool added;
++	unsigned long flags;
+ 	u32 bsscfgidx;
+ 
+ 	if (p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif)
+@@ -2256,6 +2257,14 @@
+ 		goto rollback;
+ 	}
+ 	p2p->bss_idx[P2PAPI_BSSCFG_DEVICE].vif = p2p_vif;
++	/* Publish readiness only after successful ADD and initialization.
++	 * The event lock still protects the create handoff here.
++	 */
++	if (!p2p_ifp->ndev) {
++		spin_lock_irqsave(&drvr->if_event_lock, flags);
++		p2p_ifp->fweh_p2pdev_ready = true;
++		spin_unlock_irqrestore(&drvr->if_event_lock, flags);
++	}
+ 	event->vif = NULL;
+ 	event->action = 0;
+ 	event->expected_action = 0;
+@@ -2513,7 +2522,10 @@
+ 		wiphy_unlock(cfg->wiphy);
+ 		rtnl_unlock();
+ 	}
+-	brcmf_free_vif(vif);
++	/* The non-netdev ifp owner releases vif storage with its final
++	 * reference, after ordinary event borrows have returned.
++	 */
++	brcmf_retire_vif(vif);
+ }
+ 
+ int brcmf_p2p_start_device(struct wiphy *wiphy, struct wireless_dev *wdev)
